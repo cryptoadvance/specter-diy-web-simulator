@@ -13,6 +13,7 @@ specter-diy PR event
                                                        ├─ validate live PR
                                                        ├─ untrusted runner: firmware + WASM/data + tests
                                                        ├─ fresh trusted runner: JS from exact base SHA
+                                                       ├─ GitHub App reports firmware status on exact source SHA
                                                        ├─ finalizer: validate and combine artifacts
                                                        ├─ publish immutable Pages preview + trusted state
                                                        └─ machine user updates one marked PR comment
@@ -141,25 +142,37 @@ for the basic setup.
 
 ## Request validation and lifecycle
 
-Specter DIY's `pull_request_target` workflow handles PR open, synchronize,
-reopen, ready-for-review, and close events. Same-repository and fork PRs both
-start automatically after the dispatcher verifies the current PR and exact
-head SHA. Closing a PR always dispatches cleanup. The workflow reads only
-trusted event metadata and a script checked out from the protected default
-branch; it does not check out or execute PR code. It dispatches a unique request
-ID, base repository and exact base SHA/ref, head repository, PR number, exact
-head SHA/ref, action, and source `updated_at`. Closing a PR sends
-`action=delete`.
+Specter DIY's native `CI` workflow is the approval gate. When a PR
+CI run starts (`workflow_run: in_progress`), the trusted dispatcher validates
+the exact CI run and current PR head SHA, then sends the same validated
+`workflow_dispatch` request as before. First-time contributors may be blocked
+by GitHub's `action_required` status. A trusted `pull_request_target`
+dispatcher asks this repository's `approval.yml` to verify the blocked CI
+run, then posts the direct approval link via the same machine-user comment.
+It does not execute or check out PR code. Once CI is approved, the full
+firmware + WebAssembly build starts automatically. Closing the PR dispatches
+`action=delete` for preview and artifact cleanup.
 
-After a successful dispatch, the Specter workflow exits. It does not wait for
-the firmware or browser build. The simulator finalizer validates the live PR
-again before publication and before reporting. Its persistent state prevents a
-stale finalizer from replacing a newer result or comment.
+At most one firmware/browser build and one trusted-runtime build run at a time
+across all PRs. GitHub's bounded concurrency queues can reject excess work;
+maintainers may retry a preview. Queued requests are revalidated when each job
+starts, and drafts cannot start or publish builds. Converting an existing PR to
+draft does not remove an already published preview; closing it requests cleanup.
 
-This workflow uses `pull_request_target`. Repository or organization Actions
-policy must permit that event for public repositories. A repository or
-organization administrator should verify the policy before GitHub's announced
-November 2, 2026 enforcement date.
+Maintainers may also post exactly `/build` (or `/Build`) on an open PR to
+start a new full build from its current head SHA, even after native CI expired;
+the dispatcher confirms the comment author has current write permission.
+The `Actions → Browser simulator preview → Run workflow` control accepts a PR
+number as an alternative. Manual builds do not retroactively change GitHub's
+native CI result. The trusted dispatcher has only metadata-read and limited
+Web Simulator dispatch rights, while PR-controlled code always runs without
+secrets or write access. A dispatched build does not wait on the Specter side.
+
+The early approval notice and final result use the **same** marked bot comment,
+updated in place and deduplicated. The approval notice is written only when the
+live PR and an actual blocked native CI run match the exact source SHA.
+Repository or organization Actions policy must allow the trusted
+`pull_request_target` and `workflow_run` events for this to work.
 
 The Web Simulator validates the paired base repository and compares the request
 to the live GitHub PR before building. Build requests must match an open PR's
@@ -167,7 +180,7 @@ base, head repository, branch, number, and exact SHA. The source checkout is by
 SHA, including submodules. The trusted finalizer validates the exact request,
 run identity, monotonic state, and live PR again before it reports the result.
 
-The trusted simulator finalizer writes a **single normal PR comment** through a
+The trusted simulator approval reporter or finalizer writes a **single normal PR comment** through a
 dedicated, non-collaborator **machine-user account** (for example,
 `specter-preview-bot`). The bot must have **only read access** to
 `cryptoadvance/specter-diy`: do not add it as a repository collaborator or
@@ -202,10 +215,70 @@ A classic PAT's `public_repo` scope is wider than PR comments, but it never
 grants repository permissions beyond the machine user's own. Because this user
 has no write access to Specter DIY, it cannot edit third-party PR descriptions
 or other users' comments. It may still perform ordinary GitHub public-user
-actions (such as opening its own issues). The bot token must be kept ONLY in
+actions (such as opening its own issues). The bot token must be kept ONLY in trusted approval/reporting jobs and
 the trusted finalizer; untrusted build, verification, and dispatch jobs must
 never receive it. Keep `WEB_SIMULATOR_DISPATCH_TOKEN` separately in the
 Specter DIY repository: it only dispatches the Web Simulator workflow.
+
+### Required firmware status for Specter DIY
+
+After this workflow change is merged into the production Web Simulator, its
+trusted status jobs can report the firmware result to the exact Specter PR head
+commit as the commit status `specter/firmware-build`. It is `pending` before
+the untrusted build starts. The firmware status confirms that the native tests
+and firmware builds completed successfully for the validated PR commit. The
+build job checks the expected checkout SHA, verifies that the generated `.bin`
+and `.hex` artifacts are present and non-empty, and records their SHA-256
+hashes. These hashes identify the generated artifacts but do not constitute
+independent build verification or a firmware security attestation. The status
+fails if those steps do not complete. Browser runtime tests and Pages publishing
+remain part of the preview result/comment; they do not change this firmware-only
+status. The status API receives the validated 40-character PR head SHA, never a
+branch name or a synthetic merge SHA.
+
+Set up a dedicated GitHub App for this one status integration:
+
+1. An owner of the `cryptoadvance` organization creates an organization-owned
+   GitHub App named **Specter Firmware Status**. No webhook URL or subscribed
+   events are needed; disable the webhook.
+2. Under **Repository permissions**, grant only **Commit statuses: Read and
+   write**. Leave organization and account permissions unset, and keep the
+   default read-only Metadata permission. The workflow mints a short-lived
+   installation token restricted again to `cryptoadvance/specter-diy` and
+   `statuses: write`.
+3. Install the App on the `cryptoadvance` organization and select **Only select
+   repositories → specter-diy**. Do not install it on the Web Simulator or on
+   contributor forks.
+4. Generate an App private key. In the production Web Simulator repository,
+   create **Settings → Environments → New environment** named
+   `firmware-status`. Set deployment branches and tags to **Selected branches
+   and tags**, with only the Web Simulator default branch (`main`) allowed. Do
+   not add required reviewers, so automatic status updates do not pause for
+   manual approval.
+   Add the private key as the environment secret
+   `SPECTER_FIRMWARE_STATUS_APP_PRIVATE_KEY`. Do not save this key as a
+   repository-wide secret.
+5. In the production Web Simulator repository's **Settings → Secrets and
+   variables → Actions → Variables**, add
+   `SPECTER_FIRMWARE_STATUS_APP_CLIENT_ID` with the App's Client ID. Set
+   `SPECTER_FIRMWARE_STATUS_ENABLED` to the exact value `true` only after the
+   App is installed and the environment secret and branch restriction are in
+   place.
+6. After one production preview has reported the status, configure protection
+   for `master` in `cryptoadvance/specter-diy` (**Settings → Branches**, or its
+   repository ruleset). Enable **Require status checks to pass before merging**;
+   add `specter/firmware-build` and choose **Specter Firmware Status** as the
+   expected source App. Keep the repository's existing native CI checks
+   required as well.
+
+The branch rule belongs on Specter DIY, while the App key and variables belong
+in the Web Simulator. Once required, a missing, pending, or failed status blocks
+merging. If the final reporter cannot update GitHub, the missing or pending
+status remains and blocks the PR. Disabling `SPECTER_FIRMWARE_STATUS_ENABLED`
+stops future reports but does not erase a success already recorded for the same
+SHA; a new SHA without its own successful status remains blocked. This
+integration reports a commit status rather than a Check Run because the check
+only needs to represent the exact-SHA firmware result.
 
 ### Production merge prerequisite: protect `main`
 

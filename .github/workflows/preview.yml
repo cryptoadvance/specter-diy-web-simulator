@@ -54,7 +54,7 @@ permissions:
 jobs:
   validate:
     name: Validate paired Specter PR request
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: read
@@ -84,20 +84,66 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 web/tools/validate_preview_request.py
 
+  report_firmware_pending:
+    name: Report Specter firmware status pending
+    needs: validate
+    if: >-
+      needs.validate.result == 'success' &&
+      needs.validate.outputs.action == 'build' &&
+      needs.validate.outputs.base_repository == 'cryptoadvance/specter-diy' &&
+      vars.SPECTER_FIRMWARE_STATUS_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: firmware-status
+    permissions:
+      contents: read
+    steps:
+      - name: Check out trusted Web Simulator status reporter
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4 pinned commit
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Create least-privilege Specter status token
+        id: app-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          client-id: ${{ vars.SPECTER_FIRMWARE_STATUS_APP_CLIENT_ID }}
+          private-key: ${{ secrets.SPECTER_FIRMWARE_STATUS_APP_PRIVATE_KEY }}
+          owner: cryptoadvance
+          repositories: specter-diy
+          permission-statuses: write
+      - name: Set the exact source commit status to pending
+        env:
+          ACTION: ${{ needs.validate.outputs.action }}
+          BASE_REPOSITORY: ${{ needs.validate.outputs.base_repository }}
+          HEAD_SHA: ${{ needs.validate.outputs.head_sha }}
+          PR_NUMBER: ${{ needs.validate.outputs.pr_number }}
+          SIMULATOR_REPOSITORY: ${{ github.repository }}
+          STATUS_STATE: pending
+          STATUS_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: python3 web/tools/report_firmware_status.py
+
   build:
     name: Build PR firmware and browser payload
-    needs: validate
-    if: needs.validate.outputs.action == 'build'
-    runs-on: ubuntu-latest
+    needs: [validate, report_firmware_pending]
+    if: >-
+      ${{ !cancelled() &&
+      needs.validate.result == 'success' &&
+      needs.validate.outputs.action == 'build' &&
+      (needs.report_firmware_pending.result == 'success' ||
+       needs.report_firmware_pending.result == 'skipped') }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 180
     concurrency:
-      group: preview-build-${{ github.repository }}-${{ needs.validate.outputs.pr_number }}
-      cancel-in-progress: true
+      group: preview-build-global-${{ github.repository }}
+      cancel-in-progress: false
+      queue: max
     permissions:
       contents: read
     outputs:
       firmware_url: ${{ steps.firmware.outputs.artifact-url }}
       firmware_name: ${{ steps.record_firmware.outputs.firmware_name }}
+      firmware_build_result: ${{ steps.record_firmware.outcome }}
     env:
       BASE_REPOSITORY: ${{ needs.validate.outputs.base_repository }}
       BASE_SHA: ${{ needs.validate.outputs.base_sha }}
@@ -122,6 +168,12 @@ jobs:
           ref: ${{ github.sha }}
           path: simulator
           persist-credentials: false
+      - name: Revalidate queued request before running PR code
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          PREVIEW_INPUTS_JSON: ${{ toJSON(inputs) }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 simulator/web/tools/validate_preview_request.py
       - name: Check out exact Specter PR source
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4 pinned commit
         with:
@@ -164,9 +216,9 @@ jobs:
           make test
       - name: Install Nix
         uses: DeterminateSystems/nix-installer-action@da36cb69b1c3247ad7a1f931ebfd954a1105ef14 # v14
-      - name: Build Specter firmware from the verified source SHA
+      - name: Build Unix simulator and STM32 firmware from the verified source SHA
         working-directory: specter-diy
-        run: nix develop -c make disco
+        run: nix develop -c make unix disco
       - name: Record and stage firmware provenance
         id: record_firmware
         run: python3 simulator/web/tools/record_firmware.py
@@ -205,15 +257,61 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
+  report_firmware_result:
+    name: Report Specter firmware build result
+    needs: [validate, report_firmware_pending, build]
+    if: >-
+      ${{ always() &&
+      needs.validate.result == 'success' &&
+      needs.validate.outputs.action == 'build' &&
+      needs.validate.outputs.base_repository == 'cryptoadvance/specter-diy' &&
+      vars.SPECTER_FIRMWARE_STATUS_ENABLED == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: firmware-status
+    permissions:
+      contents: read
+    steps:
+      - name: Check out trusted Web Simulator status reporter
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4 pinned commit
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Create least-privilege Specter status token
+        id: app-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          client-id: ${{ vars.SPECTER_FIRMWARE_STATUS_APP_CLIENT_ID }}
+          private-key: ${{ secrets.SPECTER_FIRMWARE_STATUS_APP_PRIVATE_KEY }}
+          owner: cryptoadvance
+          repositories: specter-diy
+          permission-statuses: write
+      - name: Set the firmware result on the exact source commit
+        env:
+          ACTION: ${{ needs.validate.outputs.action }}
+          BASE_REPOSITORY: ${{ needs.validate.outputs.base_repository }}
+          HEAD_SHA: ${{ needs.validate.outputs.head_sha }}
+          PR_NUMBER: ${{ needs.validate.outputs.pr_number }}
+          SIMULATOR_REPOSITORY: ${{ github.repository }}
+          STATUS_STATE: ${{ needs.build.outputs.firmware_build_result == 'success' && 'success' || 'failure' }}
+          STATUS_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: python3 web/tools/report_firmware_status.py
+
   trusted_runtime:
     name: Build trusted JavaScript runtime from the PR base
-    needs: validate
-    if: needs.validate.outputs.action == 'build'
-    runs-on: ubuntu-latest
+    needs: [validate, report_firmware_pending]
+    if: >-
+      ${{ !cancelled() &&
+      needs.validate.result == 'success' &&
+      needs.validate.outputs.action == 'build' &&
+      (needs.report_firmware_pending.result == 'success' ||
+       needs.report_firmware_pending.result == 'skipped') }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 180
     concurrency:
-      group: preview-runtime-${{ github.repository }}-${{ needs.validate.outputs.pr_number }}
-      cancel-in-progress: true
+      group: preview-runtime-global-${{ github.repository }}
+      cancel-in-progress: false
+      queue: max
     permissions:
       contents: read
     env:
@@ -234,6 +332,12 @@ jobs:
           ref: ${{ github.sha }}
           path: simulator
           persist-credentials: false
+      - name: Revalidate queued request before building runtime
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          PREVIEW_INPUTS_JSON: ${{ toJSON(inputs) }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 simulator/web/tools/validate_preview_request.py
       - name: Check out exact validated PR base source
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4 pinned commit
         with:
@@ -297,8 +401,13 @@ jobs:
   verify:
     name: Verify the published preview on a clean runner
     needs: [validate, build, trusted_runtime]
-    if: needs.validate.outputs.action == 'build'
-    runs-on: ubuntu-latest
+    if: >-
+      ${{ !cancelled() &&
+      needs.validate.result == 'success' &&
+      needs.validate.outputs.action == 'build' &&
+      needs.build.result == 'success' &&
+      needs.trusted_runtime.result == 'success' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
     permissions:
       actions: read
@@ -435,7 +544,7 @@ jobs:
     name: Publish immutable preview state and PR result
     needs: [validate, build, trusted_runtime, verify]
     if: ${{ always() && needs.validate.result == 'success' }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     environment:
       name: github-pages
