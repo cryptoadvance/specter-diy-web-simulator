@@ -47,6 +47,17 @@ on:
         description: PR updated_at timestamp from the source event
         type: string
         required: true
+      force_rebuild:
+        description: Explicit maintainer rebuild; do not reuse an existing preview
+        type: boolean
+        required: false
+        default: false
+
+# Serialize build, publication, and deletion for the same PR.
+concurrency:
+  group: preview-pr-${{ inputs.pr_number }}
+  cancel-in-progress: false
+  queue: max
 
 permissions:
   contents: read
@@ -59,7 +70,9 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
+      actions: read
     outputs:
+      duplicate: ${{ steps.deduplicate.outputs.duplicate }}
       request_id: ${{ steps.validate.outputs.request_id }}
       action: ${{ steps.validate.outputs.action }}
       base_repository: ${{ steps.validate.outputs.base_repository }}
@@ -83,12 +96,20 @@ jobs:
           PREVIEW_INPUTS_JSON: ${{ toJSON(inputs) }}
           GH_TOKEN: ${{ github.token }}
         run: python3 web/tools/validate_preview_request.py
+      - name: Check for an already published identical build
+        id: deduplicate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE_REBUILD: ${{ inputs.force_rebuild }}
+          FIRMWARE_STATUS_ENABLED: ${{ vars.SPECTER_FIRMWARE_STATUS_ENABLED }}
+        run: python3 web/tools/deduplicate_preview.py
 
   report_firmware_pending:
     name: Report Specter firmware status pending
     needs: validate
     if: >-
       needs.validate.result == 'success' &&
+      needs.validate.outputs.duplicate == 'false' &&
       needs.validate.outputs.action == 'build' &&
       needs.validate.outputs.base_repository == 'cryptoadvance/specter-diy' &&
       vars.SPECTER_FIRMWARE_STATUS_ENABLED == 'true'
@@ -129,6 +150,7 @@ jobs:
     if: >-
       ${{ !cancelled() &&
       needs.validate.result == 'success' &&
+      needs.validate.outputs.duplicate == 'false' &&
       needs.validate.outputs.action == 'build' &&
       (needs.report_firmware_pending.result == 'success' ||
        needs.report_firmware_pending.result == 'skipped') }}
@@ -263,6 +285,7 @@ jobs:
     if: >-
       ${{ always() &&
       needs.validate.result == 'success' &&
+      needs.validate.outputs.duplicate == 'false' &&
       needs.validate.outputs.action == 'build' &&
       needs.validate.outputs.base_repository == 'cryptoadvance/specter-diy' &&
       vars.SPECTER_FIRMWARE_STATUS_ENABLED == 'true' }}
@@ -303,6 +326,7 @@ jobs:
     if: >-
       ${{ !cancelled() &&
       needs.validate.result == 'success' &&
+      needs.validate.outputs.duplicate == 'false' &&
       needs.validate.outputs.action == 'build' &&
       (needs.report_firmware_pending.result == 'success' ||
        needs.report_firmware_pending.result == 'skipped') }}
@@ -404,6 +428,7 @@ jobs:
     if: >-
       ${{ !cancelled() &&
       needs.validate.result == 'success' &&
+      needs.validate.outputs.duplicate == 'false' &&
       needs.validate.outputs.action == 'build' &&
       needs.build.result == 'success' &&
       needs.trusted_runtime.result == 'success' }}
@@ -543,7 +568,7 @@ jobs:
   finalize:
     name: Publish immutable preview state and PR result
     needs: [validate, build, trusted_runtime, verify]
-    if: ${{ always() && needs.validate.result == 'success' }}
+    if: ${{ always() && needs.validate.result == 'success' && needs.validate.outputs.duplicate == 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     environment:
