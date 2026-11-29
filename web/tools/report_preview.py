@@ -2,13 +2,14 @@
 """Report a validated preview result on its Specter PR using a non-collaborator machine-user PAT."""
 from pathlib import Path
 from urllib.parse import urlencode
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 import json
 import os
 import re
 import sys
 
-from publish_preview import _load_state, _validate_live_pr
+from publish_preview import _load_state, _validate_live_pr, _write_json
 from validate_preview_request import parse_time, canonical_time
 
 
@@ -57,7 +58,8 @@ def managed_comments(comments, expected_login):
 def list_comments(repository, number, token, request_fn=api):
     result = []
     page = 1
-    while True:
+    # Only for legacy cards without a stored ID. Never scan an unbounded timeline.
+    while page <= 3:
         path = f"/repos/{repository}/issues/{number}/comments?" + urlencode(
             {"per_page": 100, "page": page})
         batch = request_fn("GET", path, token)
@@ -67,6 +69,36 @@ def list_comments(repository, number, token, request_fn=api):
         if len(batch) < 100:
             return result
         page += 1
+    return result
+
+
+def comment_state(pages, number):
+    if type(number) is not int or number <= 0:
+        raise ValueError("invalid PR number")
+    path = pages / ".preview-state" / "pr" / f"{number}.json"
+    record = _load_state(path) or {}
+    return path, record, record.setdefault("comment_state", {})
+
+
+def find_managed_comments(repository, number, login, token, state, request_fn=api):
+    """Use a direct pointer. Bounded legacy discovery runs only without an index."""
+    if "bot_comment_id" not in state:
+        return managed_comments(list_comments(repository, number, token, request_fn), login)
+    comment_id = state["bot_comment_id"]
+    if comment_id is None:
+        return []
+    if type(comment_id) is not int or comment_id <= 0:
+        raise ValueError("invalid bot comment pointer")
+    try:
+        comment = request_fn("GET", f"/repos/{repository}/issues/comments/{comment_id}", token)
+    except HTTPError as exc:
+        if exc.code == 404:
+            return []
+        raise
+    if (not managed_comments([comment], login) or comment.get("id") != comment_id or
+            comment.get("issue_url") != f"https://api.github.com/repos/{repository}/issues/{number}"):
+        raise ValueError("bot comment pointer does not identify this PR's managed card")
+    return [comment]
 
 
 def _valid_success(item, number, site_base, simulator_repository):
@@ -154,7 +186,8 @@ def comment_body(state, action, result, number, site_base, simulator_repository)
     return "\n".join(lines)
 
 
-def replace_managed_comment(repository, number, comments, expected_login, token, body, request_fn=api):
+def replace_managed_comment(repository, number, comments, expected_login, token, body, request_fn=api,
+                            state=None):
     """Keep the earliest owned preview comment; PATCH in place, never repost it.
 
     The stable comment ID avoids duplicate timeline entries and notifications.
@@ -168,6 +201,8 @@ def replace_managed_comment(repository, number, comments, expected_login, token,
     if body is None:
         for cid in ids:
             request_fn("DELETE", f"/repos/{repository}/issues/comments/{cid}", token)
+        if state is not None:
+            state["bot_comment_id"] = None
         return len(ids)
     if owned:
         survivor = owned[0]
@@ -187,6 +222,8 @@ def replace_managed_comment(repository, number, comments, expected_login, token,
                 response.get("id") != survivor["id"] or
                 (response.get("user") or {}).get("login") != expected_login):
                 raise ValueError("Comment update was not confirmed for the expected bot")
+        if state is not None:
+            state["bot_comment_id"] = survivor["id"]
         obsolete = ids[1:]
     else:
         response = request_fn(
@@ -197,6 +234,8 @@ def replace_managed_comment(repository, number, comments, expected_login, token,
             type(response.get("id")) is not int or response["id"] <= 0 or
             (response.get("user") or {}).get("login") != expected_login):
             raise ValueError("Comment creation was not confirmed for the expected bot")
+        if state is not None:
+            state["bot_comment_id"] = response["id"]
         obsolete = []
     for cid in obsolete:
         request_fn("DELETE", f"/repos/{repository}/issues/comments/{cid}", token)
@@ -241,12 +280,15 @@ def report(request, pages, simulator_repository, simulator_sha, run_id, run_atte
     if not _validate_live_pr(request, token, fetch):
         return {"applied": False, "status": "stale-pr"}
 
-    comments = list_comments(request["base_repository"], request["pr_number"], token, request_fn)
+    index = state.setdefault("comment_state", {})
+    comments = find_managed_comments(request["base_repository"], request["pr_number"],
+                                     expected_login, token, index, request_fn)
     if request["action"] == "delete":
         removed = replace_managed_comment(
             request["base_repository"], request["pr_number"], comments,
-            expected_login, token, None, request_fn,
+            expected_login, token, None, request_fn, state=index,
         )
+        _write_json(pages, state_path, state)
         return {"applied": True, "status": "deleted", "removed_comments": removed}
 
     owner, repository_name = simulator_repository.split("/", 1)
@@ -255,8 +297,9 @@ def report(request, pages, simulator_repository, simulator_sha, run_id, run_atte
                         site_base, simulator_repository)
     removed = replace_managed_comment(
         request["base_repository"], request["pr_number"], comments,
-        expected_login, token, body, request_fn,
+        expected_login, token, body, request_fn, state=index,
     )
+    _write_json(pages, state_path, state)
     return {"applied": True, "status": result, "removed_comments": removed}
 
 
@@ -301,12 +344,15 @@ def report_capacity_evictions(pr_numbers, pages, simulator_repository, simulator
             results.append({"pr_number": number, "status": "stale-pr"})
             continue
 
-        comments = list_comments(request["base_repository"], number, token, request_fn)
+        index = state.setdefault("comment_state", {})
+        comments = find_managed_comments(request["base_repository"], number,
+                                         expected_login, token, index, request_fn)
         body = comment_body(state, "build", "success", number, site_base, simulator_repository)
         removed = replace_managed_comment(
             request["base_repository"], number, comments,
-            expected_login, token, body, request_fn,
+            expected_login, token, body, request_fn, state=index,
         )
+        _write_json(pages, pages / ".preview-state" / "pr" / f"{number}.json", state)
         results.append({"pr_number": number, "status": "reported",
                         "removed_comments": removed})
     return results

@@ -22,9 +22,15 @@ permissions:
 jobs:
   approval_notice:
     name: Post/update the single Specter preview comment
-    if: github.repository == 'cryptoadvance/specter-diy-web-simulator'
+    if: github.repository == 'cryptoadvance/specter-diy-web-simulator' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR_NUMBER: ${{ inputs.pr_number }}
+      PAGES_DIR: ${{ github.workspace }}/pages
     concurrency:
       group: preview-publish-${{ github.repository }}
       cancel-in-progress: false
@@ -35,6 +41,9 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      - name: Load persistent PR state
+        id: state
+        run: bash web/tools/checkout_comment_state.sh
       - name: Verify native CI approval is needed and update the bot-owned PR comment
         env:
           PR_NUMBER: ${{ inputs.pr_number }}
@@ -43,3 +52,10 @@ jobs:
           SPECTER_PREVIEW_BOT_TOKEN: ${{ secrets.SPECTER_PREVIEW_BOT_TOKEN }}
           SPECTER_PREVIEW_BOT_LOGIN: ${{ vars.SPECTER_PREVIEW_BOT_LOGIN }}
         run: python3 web/tools/report_approval.py
+
+      - name: Persist PR comment state
+        if: always() && steps.state.outcome == 'success'
+        run: |
+          if [ -f "pages/.preview-state/pr/$PR_NUMBER.json" ]; then
+            bash web/tools/commit_comment_state.sh
+          fi

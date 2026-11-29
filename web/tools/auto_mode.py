@@ -2,10 +2,13 @@
 """Update the bot's auto-mode display; dispatcher independently authorizes builds."""
 import re
 import os
+from pathlib import Path
 from datetime import datetime, timezone
 from urllib.error import HTTPError
 
-from report_preview import TARGET_REPOSITORY, api, verify_machine_user
+from report_preview import (TARGET_REPOSITORY, api, verify_machine_user,
+                            find_managed_comments, comment_state, replace_managed_comment)
+from publish_preview import _write_json
 
 MARKER = re.compile(r"<!-- specter-auto-mode:([1-9][0-9]*) -->")
 BLOCK = re.compile(r"\n?<!-- specter-auto-begin -->\n.*?\n<!-- specter-auto-end -->\n?", re.DOTALL)
@@ -73,57 +76,25 @@ def render_status(number, comment_id, username, created_at=None):
     return status
 
 
-def find_bot_comment(number, username, token, request_fn=api):
-    """Search only the bot's own comments, not the PR's untrusted comment stream."""
-    if not LOGIN.fullmatch(username):
-        raise ValueError("invalid bot username")
-    query = """query($login:String!,$cursor:String) { user(login:$login) {
-      issueComments(first:100,after:$cursor) { pageInfo { hasNextPage endCursor }
-        nodes { url body issue { number repository { nameWithOwner } } } } } }"""
-    cursor = None
-    for _ in range(100):
-        result = request_fn("POST", "/graphql", token,
-                            {"query": query, "variables": {"login": username, "cursor": cursor}})
-        if not isinstance(result, dict) or result.get("errors"):
-            raise ValueError("cannot load bot comments")
-        try:
-            page = result["data"]["user"]["issueComments"]
-            for comment in page["nodes"]:
-                if not isinstance(comment, dict) or not isinstance(comment.get("issue"), dict):
-                    continue
-                issue = comment["issue"]
-                if (issue["number"] != number or
-                        issue["repository"]["nameWithOwner"].lower() != TARGET_REPOSITORY or
-                        "<!-- specter-web-simulator-preview -->" not in comment["body"]):
-                    continue
-                match = re.fullmatch(
-                    rf"https://github\.com/{re.escape(TARGET_REPOSITORY)}/(?:pull|issues)/{number}#issuecomment-([1-9][0-9]*)",
-                    comment["url"], re.IGNORECASE)
-                if not match:
-                    raise ValueError("invalid bot comment URL")
-                return {"id": int(match.group(1)), "body": comment["body"], "user": {"login": username}}
-            if not page["pageInfo"]["hasNextPage"]:
-                return None
-            next_cursor = page["pageInfo"]["endCursor"]
-            if not isinstance(next_cursor, str) or not next_cursor or next_cursor == cursor:
-                raise ValueError("invalid bot comment pagination")
-            cursor = next_cursor
-        except (KeyError, TypeError) as exc:
-            raise ValueError("invalid bot comments response") from exc
-    raise ValueError("bot comment lookup exceeded its page limit")
-
-
-def update_mode(number, comment_id, mode, token, bot_login, request_fn=api):
-    """Update the card after the dispatcher has performed its permission check."""
+def update_mode(number, comment_id, mode, token, bot_login, request_fn=api, *, pages):
+    """Persist the pointer before updating its non-authoritative display."""
     if mode not in ("set", "clear"):
         raise ValueError("invalid update mode")
+    if type(comment_id) is not int or comment_id <= 0:
+        raise ValueError("invalid comment ID")
     verify_machine_user(token, bot_login, request_fn)
-    card = find_bot_comment(number, bot_login, token, request_fn)
-    approver = valid_approval(number, comment_id, token, request_fn) if mode == "set" else None
-    if mode == "set" and not approver:
-        return "invalid-approval"
-    created_at = None
+    path, record, index = comment_state(pages, number)
+    previous = index.get("approval")
+    if previous is not None:
+        if (not isinstance(previous, dict) or type(previous.get("comment_id")) is not int or
+                previous["comment_id"] <= 0 or type(previous.get("active")) is not bool):
+            raise ValueError("invalid stored approval")
+        timestamp(previous["created_at"])
+
     if mode == "set":
+        approver = valid_approval(number, comment_id, token, request_fn)
+        if not approver:
+            return "invalid-approval"
         try:
             source = request_fn("GET", f"/repos/{TARGET_REPOSITORY}/issues/comments/{comment_id}", token)
         except HTTPError as exc:
@@ -131,42 +102,44 @@ def update_mode(number, comment_id, mode, token, bot_login, request_fn=api):
                 return "invalid-approval"
             raise
         created_at = source["created_at"]
-        timestamp(created_at)
-    if mode == "set" and card:
-        previous = MARKER.findall(card["body"])
-        if len(previous) > 1:
-            raise ValueError("multiple auto-mode pointers")
-        if previous and int(previous[0]) != comment_id:
-            # A delayed older request must not overwrite a newer approval. If
-            # the old source has vanished, clear the existing pointer first.
-            times = re.findall(r"<!-- specter-auto-created:([^ ]+) -->", card["body"])
-            if len(times) != 1:
+        order = (timestamp(created_at), comment_id)
+        if previous:
+            old_order = (timestamp(previous["created_at"]), previous["comment_id"])
+            if order < old_order or (order == old_order and not previous["active"]):
                 return "superseded"
-            if ((timestamp(created_at), comment_id) <=
-                    (timestamp(times[0]), int(previous[0]))):
-                return "superseded"
-    if mode == "clear":
-        if not card:
-            return "no-card"
-        stored = MARKER.findall(card["body"])
-        if len(stored) != 1 or int(stored[0]) != comment_id:
+        index["approval"] = {"comment_id": comment_id, "created_at": created_at, "active": True}
+    else:
+        if not previous or previous["comment_id"] != comment_id:
             return "superseded"
+        index["approval"] = {**previous, "active": False}
+        approver = None
+
+    _write_json(pages, path, record)
+    cards = find_managed_comments(TARGET_REPOSITORY, number, bot_login, token, index, request_fn)
+    card = min(cards, key=lambda item: item["id"]) if cards else None
+    if not card and mode == "clear":
+        return "disabled"
     body = card["body"] if card else "**Specter PR Build**\n\n<!-- specter-web-simulator-preview -->"
     body = BLOCK.sub("\n", body).rstrip()
     if approver:
-        body += "\n\n<!-- specter-auto-begin -->\n" + render_status(number, comment_id, approver, created_at) + "\n<!-- specter-auto-end -->"
+        body += "\n\n<!-- specter-auto-begin -->\n" + render_status(
+            number, comment_id, approver, created_at) + "\n<!-- specter-auto-end -->"
     else:
         body += "\n\n<!-- specter-auto-begin -->\n**Build mode:** No auto approval\n<!-- specter-auto-end -->"
-    if card and card["body"] == body:
-        return "unchanged"
+    # replace_managed_comment preserves old display blocks for build reports;
+    # remove that block here because this operation explicitly changes it.
     if card:
-        result = request_fn("PATCH", f"/repos/{TARGET_REPOSITORY}/issues/comments/{card['id']}", token, {"body": body})
+        if body != card["body"]:
+            result = request_fn("PATCH", f"/repos/{TARGET_REPOSITORY}/issues/comments/{card['id']}",
+                                token, {"body": body})
+            if (not isinstance(result, dict) or result.get("id") != card["id"] or
+                    (result.get("user") or {}).get("login") != bot_login):
+                raise ValueError("bot comment update was not confirmed")
+        index["bot_comment_id"] = card["id"]
     else:
-        result = request_fn("POST", f"/repos/{TARGET_REPOSITORY}/issues/{number}/comments", token, {"body": body})
-    if not isinstance(result, dict) or (result.get("user") or {}).get("login", "").lower() != bot_login.lower():
-        raise ValueError("bot comment update was not confirmed")
-    if card and result.get("id") != card["id"]:
-        raise ValueError("bot comment update returned another ID")
+        replace_managed_comment(TARGET_REPOSITORY, number, [], bot_login, token,
+                                body, request_fn, state=index)
+    _write_json(pages, path, record)
     return "auto" if approver else "disabled"
 
 
@@ -175,4 +148,4 @@ if __name__ == "__main__":
         raise ValueError("auto-mode reporter must run in the production simulator")
     print(update_mode(int(os.environ["PR_NUMBER"]), int(os.environ["COMMENT_ID"]),
                       os.environ["AUTO_MODE_ACTION"], os.environ["SPECTER_PREVIEW_BOT_TOKEN"],
-                      os.environ["SPECTER_PREVIEW_BOT_LOGIN"]))
+                      os.environ["SPECTER_PREVIEW_BOT_LOGIN"], pages=Path(os.environ["PAGES_DIR"])))

@@ -467,3 +467,17 @@ require SharedArrayBuffer. The DIY display has a Canvas pixel bridge for
 browsers without transferable OffscreenCanvas. Chromium is covered by CI;
 Firefox and WebKit should be checked when changing the display bridge. Test
 on physical mobile devices and hardware before any release claim.
+
+### Persistent comment index
+
+Trusted publishing, approval and auto-mode jobs share the existing `gh-pages`
+`.preview-state/pr/<number>.json` record. Its `comment_state` stores the managed
+card ID and the original approval command ID, timestamp and active flag. The
+record is a pointer, not an authorization; the source dispatcher must recheck
+current command text, repository/PR identity, maintainer permission and open epoch.
+The state is excluded from the deployed site but is readable in this public Git
+repository; do not put credentials in it. All writers must use the publishing
+concurrency group and non-force pushes. Restrict writes to the trusted branch
+and trusted workflows, and drain old runs before rollout. Legacy cards without
+an ID are discovered with at most three pages; if not found, a new card may be
+created. Existing auto approvals need to be reissued after migration.

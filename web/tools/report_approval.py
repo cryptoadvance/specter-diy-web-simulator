@@ -8,9 +8,10 @@ import re
 import time
 
 from report_preview import (
-    MARKER, TARGET_REPOSITORY, api, list_comments, managed_comments,
+    MARKER, TARGET_REPOSITORY, api, find_managed_comments, comment_state,
     replace_managed_comment, verify_machine_user,
 )
+from publish_preview import _write_json
 
 SHA_RE = re.compile(r"[a-f0-9]{40}\Z")
 EXPECTED_SIMULATOR = "cryptoadvance/specter-diy-web-simulator"
@@ -127,7 +128,8 @@ def live_pr_matches(number, sha, updated_at, token, request_fn=api):
     return pr if parse(pr.get("updated_at", "")) >= parse(updated_at) else False
 
 
-def notify(number, sha, updated_at, token, login, request_fn=api, retries=8, sleep_fn=time.sleep):
+def notify(number, sha, updated_at, token, login, request_fn=api, retries=8, sleep_fn=time.sleep,
+           pages=None):
     if (type(number) is not int or number <= 0 or
             not isinstance(sha, str) or not SHA_RE.fullmatch(sha)):
         raise ValueError("invalid PR number or head SHA")
@@ -149,18 +151,23 @@ def notify(number, sha, updated_at, token, login, request_fn=api, retries=8, sle
         return "stale-pr"
 
     verify_machine_user(token, login, request_fn)
-    comments = list_comments(TARGET_REPOSITORY, number, token, request_fn)
-    owned = managed_comments(comments, login)
+    path, record, index = comment_state(pages, number) if pages is not None else (None, {}, {})
+    owned = find_managed_comments(TARGET_REPOSITORY, number, login, token, index, request_fn)
     # Do not overwrite a newer completed report for the same exact commit.
     for comment in owned:
         body = comment.get("body", "")
         if (f"`{sha[:7]}`" in body and
                 ("[Open browser simulator]" in body or "Latest build failed." in body)):
+            index["bot_comment_id"] = comment["id"]
+            if pages is not None:
+                _write_json(pages, path, record)
             return "already-reported"
     replace_managed_comment(
-        TARGET_REPOSITORY, number, comments, login, token,
-        comment_body(sha, blocked), request_fn,
+        TARGET_REPOSITORY, number, owned, login, token,
+        comment_body(sha, blocked), request_fn, state=index,
     )
+    if pages is not None:
+        _write_json(pages, path, record)
     return "waiting"
 
 
@@ -172,6 +179,7 @@ def main():
     result = notify(
         int(os.environ["PR_NUMBER"]), os.environ["HEAD_SHA"],
         os.environ["SOURCE_UPDATED_AT"], token, login,
+        pages=Path(os.environ["PAGES_DIR"]),
     )
     print(json.dumps({"status": result}, sort_keys=True))
 

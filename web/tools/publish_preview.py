@@ -394,6 +394,13 @@ def _load_state(path: Path) -> dict | None:
         raise ValueError("Invalid preview state record")
     try:
         state = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(state, dict):
+            raise ValueError("Invalid preview state record")
+        if "comment_state" in state and not isinstance(state["comment_state"], dict):
+            raise ValueError("Invalid comment state")
+        # A first approval/notice can precede the first build.
+        if set(state) == {"comment_state"}:
+            return state
         parse_time(state["latest_source_updated_at"])
         if not re.fullmatch(r"[a-f0-9]{40}", state["latest_source_sha"]):
             raise ValueError("Invalid SHA in preview state")
@@ -405,7 +412,7 @@ def _load_state(path: Path) -> dict | None:
 
 
 def _is_newer(request: dict, run_id: int, run_attempt: int, state: dict | None) -> bool:
-    if state is None:
+    if state is None or set(state) == {"comment_state"}:
         return True
     candidate_time = parse_time(request["source_updated_at"])
     state_time = parse_time(state["latest_source_updated_at"])
@@ -730,6 +737,11 @@ def publish(request: dict, pages: Path, browser_archive: Path, firmware_dir: Pat
         "simulator_sha": simulator_sha,
         "successful_previews": [] if effective == "deleted" else successful,
     }
+    if previous and "comment_state" in previous:
+        state["comment_state"] = previous["comment_state"].copy()
+        if effective == "deleted" and state["comment_state"].get("approval"):
+            state["comment_state"]["approval"] = {
+                **state["comment_state"]["approval"], "active": False}
     _write_json(pages, state_path, state)
     if effective != "deleted":
         _write_json(pages, pages / "status" / "pr" / f"{request['pr_number']}.json", status)

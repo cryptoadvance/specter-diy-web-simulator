@@ -700,6 +700,9 @@ jobs:
           SPECTER_PREVIEW_BOT_TOKEN: ${{ secrets.SPECTER_PREVIEW_BOT_TOKEN }}
           SPECTER_PREVIEW_BOT_LOGIN: ${{ vars.SPECTER_PREVIEW_BOT_LOGIN }}
         run: python3 simulator/web/tools/report_preview.py
+      - name: Persist managed comment IDs
+        if: always() && steps.publish.outcome == 'success' && needs.validate.outputs.base_repository == 'cryptoadvance/specter-diy'
+        run: bash simulator/web/tools/commit_comment_state.sh
       - name: Remove replaced PR firmware artifacts
         id: prune-firmware
         if: >-
