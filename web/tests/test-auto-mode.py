@@ -116,6 +116,33 @@ class AutoModeTests(unittest.TestCase):
         self.assertEqual(data["inputs"]["request_id"], "specter-pr-42-" + "b" * 40 + "-11-1")
         self.assertNotIn("force_rebuild", data["inputs"])
 
+    def test_catch_up_after_failed_display_update(self):
+        def fail_display(method, path, token, data=None):
+            if method == "PATCH" and path.endswith("/issues/comments/5"):
+                raise HTTPError(path, 503, "unavailable", None, None)
+            return self.api(method, path, token, data)
+
+        with self.assertRaises(HTTPError):
+            auto.update_mode(42, 123, "set", "token", "the-bot", fail_display,
+                             pages=self.pages)
+        self.assertTrue(self.stored()["approval"]["active"])
+        self.assertEqual(self.card["body"], MARKER)
+        self.assertEqual(self.catch_up(), "dispatched")
+        self.assertEqual(len(self.dispatches), 1)
+        self.assertEqual(self.dispatches[0][1]["inputs"]["head_sha"], "b" * 40)
+
+    def test_catch_up_workflow_runs_after_display_failure(self):
+        workflow = (Path(__file__).resolve().parents[2] /
+                    ".github/workflows/auto-mode.yml").read_text()
+        catch_up = workflow.split("- name: Catch up if the PR head changed", 1)[1]
+        condition = next(line.strip() for line in catch_up.splitlines()
+                         if line.strip().startswith("if:"))
+        self.assertEqual(
+            condition,
+            "if: ${{ !cancelled() && steps.persist.outcome == 'success' && "
+            "inputs.action == 'set' && inputs.head_sha != '' }}",
+        )
+
     def test_unchanged_head_does_not_dispatch(self):
         self.update()
         self.assertEqual(self.catch_up("b" * 40), "unchanged")

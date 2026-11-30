@@ -67,7 +67,8 @@ jobs:
           fi
 
       - name: Catch up if the PR head changed before approval was persisted
-        if: steps.update.outcome == 'success' && steps.persist.outcome == 'success' && inputs.action == 'set' && inputs.head_sha != ''
+        # A failed display update must not suppress a persisted, live approval.
+        if: ${{ !cancelled() && steps.persist.outcome == 'success' && inputs.action == 'set' && inputs.head_sha != '' }}
         env:
           COMMENT_ID: ${{ inputs.comment_id }}
           APPROVED_HEAD_SHA: ${{ inputs.head_sha }}
