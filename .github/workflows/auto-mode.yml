@@ -18,6 +18,11 @@ on:
         required: false
         type: string
         default: ''
+      base_sha:
+        description: PR base at original approval dispatch (optional for older callers)
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -66,12 +71,13 @@ jobs:
             bash web/tools/commit_comment_state.sh --single-pr
           fi
 
-      - name: Catch up if the PR head changed before approval was persisted
+      - name: Catch up if the PR head changed or base changed before approval was persisted
         # A failed display update must not suppress a persisted, live approval.
         if: ${{ !cancelled() && steps.persist.outcome == 'success' && inputs.action == 'set' && inputs.head_sha != '' }}
         env:
           COMMENT_ID: ${{ inputs.comment_id }}
           APPROVED_HEAD_SHA: ${{ inputs.head_sha }}
+          APPROVED_BASE_SHA: ${{ inputs.base_sha }}
           SPECTER_PREVIEW_BOT_TOKEN: ${{ secrets.SPECTER_PREVIEW_BOT_TOKEN }}
           GH_TOKEN: ${{ github.token }}
         run: python3 web/tools/auto_mode.py --catch-up

@@ -147,11 +147,12 @@ def update_mode(number, comment_id, mode, token, bot_login, request_fn=api, *, p
 
 
 def catch_up(number, comment_id, original_sha, pages, read_token, dispatch_token,
-             run_id, run_attempt, request_fn=api):
-    """After the state push, reconcile a changed head using live authorization."""
+             run_id, run_attempt, request_fn=api, *, original_base_sha=""):
+    """After the state push, reconcile changed revisions using live authorization."""
     if (type(number) is not int or not 1 <= number <= 9999999 or
             type(comment_id) is not int or comment_id <= 0 or
-            not SHA_RE.fullmatch(original_sha)):
+            not SHA_RE.fullmatch(original_sha) or
+            (original_base_sha and not SHA_RE.fullmatch(original_base_sha))):
         raise ValueError("invalid catch-up identity")
     _, _, index = comment_state(pages, number)
     approval = index.get("approval")
@@ -163,7 +164,7 @@ def catch_up(number, comment_id, original_sha, pages, read_token, dispatch_token
         return "inactive"
     head, base = pr["head"], pr["base"]
     sha = head["sha"]
-    if sha == original_sha:
+    if sha == original_sha and (not original_base_sha or base["sha"] == original_base_sha):
         return "unchanged"
     # The pointer alone is not authorization. Recheck the command, open epoch,
     # creation timestamp and the approver's current repository permission.
@@ -204,7 +205,8 @@ if __name__ == "__main__":
     if sys.argv[1:] == ["--catch-up"]:
         print(catch_up(number, comment_id, os.environ["APPROVED_HEAD_SHA"], pages, token,
                        os.environ["GH_TOKEN"], os.environ["GITHUB_RUN_ID"],
-                       os.environ["GITHUB_RUN_ATTEMPT"]))
+                       os.environ["GITHUB_RUN_ATTEMPT"],
+                       original_base_sha=os.environ.get("APPROVED_BASE_SHA", "")))
     elif not sys.argv[1:]:
         print(update_mode(number, comment_id, os.environ["AUTO_MODE_ACTION"], token,
                           os.environ["SPECTER_PREVIEW_BOT_LOGIN"], pages=pages))

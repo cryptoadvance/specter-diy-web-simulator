@@ -102,9 +102,9 @@ class AutoModeTests(unittest.TestCase):
             self.update()
         self.assertFalse(any(method == "PATCH" for method, _ in self.calls))
 
-    def catch_up(self, sha="a" * 40):
+    def catch_up(self, sha="a" * 40, base_sha="c" * 40):
         return auto.catch_up(42, 123, sha, self.pages, "token", "dispatch-token",
-                             "11", "1", self.api)
+                             "11", "1", self.api, original_base_sha=base_sha)
 
     def test_changed_head_after_persist_is_dispatched_once(self):
         self.update()
@@ -115,6 +115,13 @@ class AutoModeTests(unittest.TestCase):
         self.assertEqual(data["inputs"]["head_sha"], "b" * 40)
         self.assertEqual(data["inputs"]["request_id"], "specter-pr-42-" + "b" * 40 + "-11-1")
         self.assertNotIn("force_rebuild", data["inputs"])
+
+    def test_changed_base_with_unchanged_head_dispatches(self):
+        self.update()
+        self.assertEqual(self.catch_up("b" * 40, "a" * 40), "dispatched")
+        self.assertEqual(len(self.dispatches), 1)
+        self.assertEqual(self.dispatches[0][1]["inputs"]["base_sha"], "c" * 40)
+        self.assertEqual(self.dispatches[0][1]["inputs"]["head_sha"], "b" * 40)
 
     def test_catch_up_after_failed_display_update(self):
         def fail_display(method, path, token, data=None):
