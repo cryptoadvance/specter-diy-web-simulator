@@ -9,15 +9,15 @@ on:
       comment_id:
         required: true
         type: string
+      action:
+        required: true
+        type: choice
+        options: [set, clear]
       head_sha:
         description: PR head at original approval dispatch (optional for older callers)
         required: false
         type: string
         default: ''
-      action:
-        required: true
-        type: choice
-        options: [set, clear]
 
 permissions:
   contents: read
