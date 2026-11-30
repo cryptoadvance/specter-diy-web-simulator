@@ -481,3 +481,10 @@ concurrency group and non-force pushes. Restrict writes to the trusted branch
 and trusted workflows, and drain old runs before rollout. Legacy cards without
 an ID are discovered with at most three pages; if not found, a new card may be
 created. Existing auto approvals need to be reissued after migration.
+
+The reuse check shares the Pages publishing lock and verifies the public PR
+status, preview pointer and build provenance without sending credentials to
+Pages. When firmware reporting is enabled, the latest exact-SHA status must be
+successful, originate from the firmware status App's bot and link to the reused
+successful workflow run. Set `SPECTER_FIRMWARE_STATUS_BOT_LOGIN` only if the App
+slug differs from `specter-firmware-status[bot]`. Uncertainty triggers a rebuild.

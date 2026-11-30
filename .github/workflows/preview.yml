@@ -67,10 +67,16 @@ jobs:
     name: Validate paired Specter PR request
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    # Serialize the live reuse check with publication and capacity eviction.
+    concurrency:
+      group: preview-publish-${{ github.repository }}
+      cancel-in-progress: false
+      queue: max
     permissions:
       contents: read
       pull-requests: read
       actions: read
+      statuses: read
     outputs:
       duplicate: ${{ steps.deduplicate.outputs.duplicate }}
       request_id: ${{ steps.validate.outputs.request_id }}
@@ -102,6 +108,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           FORCE_REBUILD: ${{ inputs.force_rebuild }}
           FIRMWARE_STATUS_ENABLED: ${{ vars.SPECTER_FIRMWARE_STATUS_ENABLED }}
+          FIRMWARE_STATUS_BOT_LOGIN: ${{ vars.SPECTER_FIRMWARE_STATUS_BOT_LOGIN }}
         run: python3 web/tools/deduplicate_preview.py
 
   report_firmware_pending:

@@ -3,7 +3,7 @@
 from base64 import b64decode
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 import json
 import os
 import re
@@ -11,20 +11,82 @@ import re
 from validate_preview_request import parse_time
 
 
+STATUS_CONTEXT = "specter/firmware-build"
+DEFAULT_STATUS_BOT = "specter-firmware-status[bot]"
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+OPENER = build_opener(NoRedirect())
+
+
+def read_json(request, limit):
+    with OPENER.open(request, timeout=15) as response:
+        raw = response.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError("Oversized deduplication response")
+    return json.loads(raw)
+
+
 def api(path, token, body=None):
     data = json.dumps(body).encode() if body is not None else None
-    request = Request("https://api.github.com" + path, data=data, headers={
-        "Accept": "application/vnd.github+json",
-        "Authorization": f"Bearer {token}",
-        "Content-Type": "application/json",
-        "User-Agent": "specter-preview-deduplication",
+    return read_json(Request("https://api.github.com" + path, data=data, headers={
+        "Accept": "application/vnd.github+json", "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json", "User-Agent": "specter-preview-deduplication",
         "X-GitHub-Api-Version": "2022-11-28",
-    })
-    with urlopen(request, timeout=15) as response:
-        raw = response.read(1024 * 1024 + 1)
-    if len(raw) > 1024 * 1024:
-        raise ValueError("Oversized deduplication API response")
-    return json.loads(raw)
+    }), 1024 * 1024)
+
+
+def public_json(url):
+    # Never send a GitHub token to Pages; the shared opener forbids redirects.
+    return read_json(Request(url, headers={"Accept": "application/json", "Cache-Control": "no-cache"}), 64 * 1024)
+
+
+def current_firmware_status(request, repository, prior_id, token, request_fn, bot_login):
+    # The combined endpoint returns the latest status per context, not history.
+    result = request_fn(
+        f"/repos/{request['base_repository']}/commits/{request['head_sha']}/status?per_page=100",
+        token)
+    matches = [item for item in result["statuses"] if item.get("context") == STATUS_CONTEXT]
+    return (result.get("sha") == request["head_sha"] and len(matches) == 1 and
+            matches[0].get("state") == "success" and
+            matches[0].get("target_url") == f"https://github.com/{repository}/actions/runs/{prior_id}" and
+            (matches[0].get("creator") or {}).get("login", "").lower() == bot_login.lower())
+
+
+def published_preview_available(request, repository, simulator_sha, state, preview, run_id, page_fn):
+    owner, name = repository.split("/", 1)
+    site = f"https://{owner.lower()}.github.io/{name}/"
+    preview_url = site + f"pr/{request['pr_number']}/{request['head_sha']}/"
+    if preview["preview_url"] != preview_url:
+        return False
+    # Construct every URL independently of public data. A unique query reduces
+    # the likelihood of reusing a stale cached response after eviction.
+    suffix = f"?verify_run={run_id}"
+    status = page_fn(site + f"status/pr/{request['pr_number']}.json" + suffix)
+    expected = {
+        "status": "success", "pr_number": request["pr_number"],
+        "source_sha": request["head_sha"], "source_repository": request["head_repository"],
+        "request_id": state["latest_request_id"], "preview_url": preview_url,
+        "firmware_url": preview["firmware_url"], "successful_previews": [preview],
+    }
+    if any(status.get(key) != value for key, value in expected.items()):
+        return False
+    build = f"builds/{request['head_repository']}/{request['head_sha']}/"
+    pointer = page_fn(preview_url + "browser/current.json" + suffix)
+    if pointer.get("build") != build:
+        return False
+    info = page_fn(preview_url + build + "build-info.json" + suffix)
+    digest = info.get("artifact_set_sha256")
+    return (info.get("source", {}).get("repository", "").lower() == request["head_repository"].lower() and
+            info.get("source", {}).get("commit") == request["head_sha"] and
+            info.get("simulator", {}).get("repository", "").lower() == repository.lower() and
+            info.get("simulator", {}).get("commit") == simulator_sha and
+            isinstance(digest, str) and re.fullmatch(r"[a-f0-9]{64}", digest) is not None and
+            pointer.get("version") == digest[:16])
 
 
 def read_state(repository, number, token, request_fn):
@@ -45,7 +107,7 @@ def current_open_period(request, state, token, request_fn):
     owner, name = request["base_repository"].split("/", 1)
     query = """query($owner:String!,$name:String!,$number:Int!) {
       repository(owner:$owner,name:$name) { pullRequest(number:$number) {
-        state createdAt headRefOid baseRefOid
+        state isDraft createdAt headRefOid baseRefOid
         timelineItems(last:1,itemTypes:[REOPENED_EVENT]) {
           nodes { ... on ReopenedEvent { createdAt } }
         }
@@ -56,7 +118,8 @@ def current_open_period(request, state, token, request_fn):
     if result.get("errors"):
         return False
     pr = result["data"]["repository"]["pullRequest"]
-    if (pr["state"] != "OPEN" or pr["headRefOid"] != request["head_sha"] or
+    if (pr["state"] != "OPEN" or pr["isDraft"] is not False or
+            pr["headRefOid"] != request["head_sha"] or
             pr["baseRefOid"] != request["base_sha"]):
         return False
     events = pr["timelineItems"]["nodes"]
@@ -69,7 +132,8 @@ def current_open_period(request, state, token, request_fn):
 
 
 def already_built(request, repository, simulator_sha, run_id, run_attempt,
-                  force, status_enabled, token, request_fn=api):
+                  force, status_enabled, token, request_fn=api, *, page_fn=public_json,
+                  status_bot_login=DEFAULT_STATUS_BOT):
     if request["action"] != "build" or force or run_attempt > 1:
         return False
     state = read_state(repository, request["pr_number"], token, request_fn)
@@ -118,20 +182,17 @@ def already_built(request, repository, simulator_sha, run_id, run_attempt,
             prior.get("path") != ".github/workflows/preview.yml" or
             prior.get("event") != "workflow_dispatch" or prior.get("head_sha") != simulator_sha):
         return False
-    if status_enabled:
-        jobs = request_fn(
-            f"/repos/{repository}/actions/runs/{prior_id}/attempts/{prior_attempt}/jobs?per_page=100",
-            token)
-        if not any(j.get("name") == "Report Specter firmware build result" and
-                   j.get("conclusion") == "success" for j in jobs["jobs"]):
-            return False
+    check_status = status_enabled and request["base_repository"] == "cryptoadvance/specter-diy"
     artifact_id = int(match.group(1))
     artifact = request_fn(f"/repos/{repository}/actions/artifacts/{artifact_id}", token)
     if (artifact.get("id") != artifact_id or artifact.get("expired") is not False or
             (artifact.get("workflow_run") or {}).get("id") != prior_id or
             parse_time(artifact["expires_at"]) <= datetime.now(timezone.utc)):
         return False
-    return current_open_period(request, state, token, request_fn)
+    return (published_preview_available(request, repository, simulator_sha, state, preview, run_id, page_fn) and
+            current_open_period(request, state, token, request_fn) and
+            (not check_status or current_firmware_status(
+                request, repository, prior_id, token, request_fn, status_bot_login)))
 
 
 def reuse_or_build(*args, **kwargs):
@@ -149,7 +210,8 @@ def main():
         request, os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_SHA"],
         int(os.environ["GITHUB_RUN_ID"]), int(os.environ["GITHUB_RUN_ATTEMPT"]),
         os.environ.get("FORCE_REBUILD") == "true",
-        os.environ.get("FIRMWARE_STATUS_ENABLED") == "true", os.environ["GH_TOKEN"])
+        os.environ.get("FIRMWARE_STATUS_ENABLED") == "true", os.environ["GH_TOKEN"],
+        status_bot_login=os.environ.get("FIRMWARE_STATUS_BOT_LOGIN") or DEFAULT_STATUS_BOT)
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
         output.write(f"duplicate={str(duplicate).lower()}\n")
     if duplicate:
