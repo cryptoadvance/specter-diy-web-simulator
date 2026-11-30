@@ -9,6 +9,11 @@ on:
       comment_id:
         required: true
         type: string
+      head_sha:
+        description: PR head at original approval dispatch (optional for older callers)
+        required: false
+        type: string
+        default: ''
       action:
         required: true
         type: choice
@@ -24,6 +29,7 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: write
+      actions: write  # Dispatch only to this simulator after approval is persisted.
     env:
       PR_NUMBER: ${{ inputs.pr_number }}
       PAGES_DIR: ${{ github.workspace }}/pages
@@ -41,6 +47,7 @@ jobs:
         id: state
         run: bash web/tools/checkout_comment_state.sh
       - name: Update auto-build mode display
+        id: update
         env:
           PR_NUMBER: ${{ inputs.pr_number }}
           COMMENT_ID: ${{ inputs.comment_id }}
@@ -50,6 +57,7 @@ jobs:
         run: python3 web/tools/auto_mode.py
 
       - name: Persist PR comment state
+        id: persist
         if: always() && steps.state.outcome == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -57,3 +65,12 @@ jobs:
           if [ -f "pages/.preview-state/pr/$PR_NUMBER.json" ]; then
             bash web/tools/commit_comment_state.sh --single-pr
           fi
+
+      - name: Catch up if the PR head changed before approval was persisted
+        if: steps.update.outcome == 'success' && steps.persist.outcome == 'success' && inputs.action == 'set' && inputs.head_sha != ''
+        env:
+          COMMENT_ID: ${{ inputs.comment_id }}
+          APPROVED_HEAD_SHA: ${{ inputs.head_sha }}
+          SPECTER_PREVIEW_BOT_TOKEN: ${{ secrets.SPECTER_PREVIEW_BOT_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 web/tools/auto_mode.py --catch-up

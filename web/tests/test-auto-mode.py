@@ -18,7 +18,7 @@ class AutoModeTests(unittest.TestCase):
         self.pages = Path(self.temp.name)
         self.path = self.pages / ".preview-state/pr/42.json"
         self.path.parent.mkdir(parents=True)
-        self.command = {"issue_url": "https://api.github.com/repos/cryptoadvance/specter-diy/issues/42",
+        self.command = {"id": 123, "issue_url": "https://api.github.com/repos/cryptoadvance/specter-diy/issues/42",
                         "body": "/build-auto", "user": {"login": "alice"},
                         "created_at": "2026-11-24T12:00:00Z", "updated_at": "2026-11-24T12:00:00Z"}
         self.card = {"id": 5, "issue_url": self.command["issue_url"], "user": {"login": "the-bot"},
@@ -27,9 +27,22 @@ class AutoModeTests(unittest.TestCase):
         self.reopened = []
         self.deleted = False
         self.pr_state = "OPEN"
+        self.permission = "write"
+        self.pr = {"number": 42, "state": "open", "draft": False,
+                   "head": {"sha": "b" * 40, "ref": "feature", "repo": {"full_name": "alice/specter-diy"}},
+                   "base": {"sha": "c" * 40, "ref": "master", "repo": {"full_name": auto.TARGET_REPOSITORY}},
+                   "updated_at": "2026-11-24T12:01:00Z"}
+        self.dispatches = []
 
     def api(self, method, path, token, data=None):
         self.calls.append((method, path))
+        if path.endswith("/pulls/42"):
+            return self.pr
+        if path.endswith("/collaborators/alice/permission"):
+            return {"permission": self.permission}
+        if path.endswith("/actions/workflows/preview.yml/dispatches"):
+            self.dispatches.append((token, data))
+            return None
         if path == "/user":
             return {"type": "User", "login": "the-bot"}
         if path.endswith("/issues/comments/123"):
@@ -88,6 +101,51 @@ class AutoModeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.update()
         self.assertFalse(any(method == "PATCH" for method, _ in self.calls))
+
+    def catch_up(self, sha="a" * 40):
+        return auto.catch_up(42, 123, sha, self.pages, "token", "dispatch-token",
+                             "11", "1", self.api)
+
+    def test_changed_head_after_persist_is_dispatched_once(self):
+        self.update()
+        self.assertEqual(self.catch_up(), "dispatched")
+        token, data = self.dispatches[0]
+        self.assertEqual(token, "dispatch-token")
+        self.assertEqual(data["ref"], "main")
+        self.assertEqual(data["inputs"]["head_sha"], "b" * 40)
+        self.assertEqual(data["inputs"]["request_id"], "specter-pr-42-" + "b" * 40 + "-11-1")
+        self.assertNotIn("force_rebuild", data["inputs"])
+
+    def test_unchanged_head_does_not_dispatch(self):
+        self.update()
+        self.assertEqual(self.catch_up("b" * 40), "unchanged")
+        self.assertEqual(self.dispatches, [])
+
+    def test_revoked_permission_edited_or_deleted_command_does_not_dispatch(self):
+        self.update()
+        self.permission = "read"
+        self.assertEqual(self.catch_up(), "invalid-approval")
+        self.permission = "write"
+        self.command["updated_at"] = "2026-11-24T12:02:00Z"
+        self.assertEqual(self.catch_up(), "invalid-approval")
+        self.command["updated_at"] = self.command["created_at"]
+        self.deleted = True
+        self.assertEqual(self.catch_up(), "invalid-approval")
+        self.assertEqual(self.dispatches, [])
+
+    def test_closed_draft_reopened_or_superseded_does_not_dispatch(self):
+        self.update()
+        self.pr["state"] = "closed"
+        self.assertEqual(self.catch_up(), "inactive")
+        self.pr["state"] = "open"
+        self.pr["draft"] = True
+        self.assertEqual(self.catch_up(), "inactive")
+        self.pr["draft"] = False
+        self.reopened = [{"createdAt": "2026-11-24T12:01:00Z"}]
+        self.assertEqual(self.catch_up(), "invalid-approval")
+        self.update("clear")
+        self.assertEqual(self.catch_up(), "superseded")
+        self.assertEqual(self.dispatches, [])
 
 if __name__ == "__main__":
     unittest.main()

@@ -2,6 +2,7 @@
 """Update the bot's auto-mode display; dispatcher independently authorizes builds."""
 import re
 import os
+import sys
 from pathlib import Path
 from datetime import datetime, timezone
 from urllib.error import HTTPError
@@ -9,6 +10,7 @@ from urllib.error import HTTPError
 from report_preview import (TARGET_REPOSITORY, api, verify_machine_user,
                             find_managed_comments, comment_state, replace_managed_comment)
 from publish_preview import _write_json
+from validate_preview_request import SHA_RE, validate_request
 
 MARKER = re.compile(r"<!-- specter-auto-mode:([1-9][0-9]*) -->")
 BLOCK = re.compile(r"\n?<!-- specter-auto-begin -->\n.*?\n<!-- specter-auto-end -->\n?", re.DOTALL)
@@ -22,7 +24,7 @@ def timestamp(value):
     return parsed.astimezone(timezone.utc)
 
 
-def valid_approval(number, comment_id, token, request_fn=api):
+def valid_approval(number, comment_id, token, request_fn=api, *, expected_created_at=None):
     """Read the source command for display; this does not authorize a build."""
     if type(number) is not int or number <= 0 or type(comment_id) is not int or comment_id <= 0:
         raise ValueError("invalid PR or comment ID")
@@ -32,13 +34,14 @@ def valid_approval(number, comment_id, token, request_fn=api):
         if exc.code == 404:
             return None
         raise
-    if not isinstance(comment, dict) or comment.get("issue_url") != (
+    if not isinstance(comment, dict) or comment.get("id") != comment_id or comment.get("issue_url") != (
             f"https://api.github.com/repos/{TARGET_REPOSITORY}/issues/{number}"):
         return None
     if (comment.get("body") or "").strip().lower() != "/build-auto":
         return None
     created = timestamp(comment.get("created_at", ""))
-    if created != timestamp(comment.get("updated_at", "")):
+    if (created != timestamp(comment.get("updated_at", "")) or
+            (expected_created_at is not None and created != timestamp(expected_created_at))):
         return None
     username = (comment.get("user") or {}).get("login", "")
     if not isinstance(username, str) or not LOGIN.fullmatch(username):
@@ -143,9 +146,67 @@ def update_mode(number, comment_id, mode, token, bot_login, request_fn=api, *, p
     return "auto" if approver else "disabled"
 
 
+def catch_up(number, comment_id, original_sha, pages, read_token, dispatch_token,
+             run_id, run_attempt, request_fn=api):
+    """After the state push, reconcile a changed head using live authorization."""
+    if (type(number) is not int or not 1 <= number <= 9999999 or
+            type(comment_id) is not int or comment_id <= 0 or
+            not SHA_RE.fullmatch(original_sha)):
+        raise ValueError("invalid catch-up identity")
+    _, _, index = comment_state(pages, number)
+    approval = index.get("approval")
+    if (not isinstance(approval, dict) or approval.get("active") is not True or
+            approval.get("comment_id") != comment_id):
+        return "superseded"
+    pr = request_fn("GET", f"/repos/{TARGET_REPOSITORY}/pulls/{number}", read_token)
+    if pr.get("state") != "open" or pr.get("draft") is not False:
+        return "inactive"
+    head, base = pr["head"], pr["base"]
+    sha = head["sha"]
+    if sha == original_sha:
+        return "unchanged"
+    # The pointer alone is not authorization. Recheck the command, open epoch,
+    # creation timestamp and the approver's current repository permission.
+    approver = valid_approval(number, comment_id, read_token, request_fn,
+                              expected_created_at=approval["created_at"])
+    if not approver:
+        return "invalid-approval"
+    try:
+        permission = request_fn("GET", f"/repos/{TARGET_REPOSITORY}/collaborators/{approver}/permission",
+                                read_token)
+    except HTTPError as exc:
+        if exc.code == 404:
+            return "invalid-approval"
+        raise
+    if permission.get("permission") not in ("write", "maintain", "admin"):
+        return "invalid-approval"
+    simulator = "cryptoadvance/specter-diy-web-simulator"
+    inputs = {
+        "request_id": f"specter-pr-{number}-{sha}-{run_id}-{run_attempt}",
+        "action": "build", "pr_number": str(number), "base_repository": TARGET_REPOSITORY,
+        "base_sha": base["sha"], "base_ref": base["ref"], "head_sha": sha,
+        "head_repository": head["repo"]["full_name"], "head_ref": head["ref"],
+        "source_updated_at": pr["updated_at"],
+    }
+    # Reuse the preview's normal identity and live-PR validation contract.
+    validate_request(inputs, simulator, read_token, lambda *_: pr)
+    request_fn("POST", f"/repos/{simulator}/actions/workflows/preview.yml/dispatches",
+               dispatch_token, {"ref": "main", "inputs": inputs})
+    return "dispatched"
+
+
 if __name__ == "__main__":
     if os.environ.get("GITHUB_REPOSITORY", "").lower() != "cryptoadvance/specter-diy-web-simulator":
         raise ValueError("auto-mode reporter must run in the production simulator")
-    print(update_mode(int(os.environ["PR_NUMBER"]), int(os.environ["COMMENT_ID"]),
-                      os.environ["AUTO_MODE_ACTION"], os.environ["SPECTER_PREVIEW_BOT_TOKEN"],
-                      os.environ["SPECTER_PREVIEW_BOT_LOGIN"], pages=Path(os.environ["PAGES_DIR"])))
+    number, comment_id = int(os.environ["PR_NUMBER"]), int(os.environ["COMMENT_ID"])
+    pages = Path(os.environ["PAGES_DIR"])
+    token = os.environ["SPECTER_PREVIEW_BOT_TOKEN"]
+    if sys.argv[1:] == ["--catch-up"]:
+        print(catch_up(number, comment_id, os.environ["APPROVED_HEAD_SHA"], pages, token,
+                       os.environ["GH_TOKEN"], os.environ["GITHUB_RUN_ID"],
+                       os.environ["GITHUB_RUN_ATTEMPT"]))
+    elif not sys.argv[1:]:
+        print(update_mode(number, comment_id, os.environ["AUTO_MODE_ACTION"], token,
+                          os.environ["SPECTER_PREVIEW_BOT_LOGIN"], pages=pages))
+    else:
+        raise ValueError("unknown auto-mode command")
