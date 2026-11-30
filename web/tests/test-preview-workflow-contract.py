@@ -146,7 +146,7 @@ class PreviewWorkflowContractTests(unittest.TestCase):
         self.assertIn("package_trusted_runtime.py", runtime)
         self.assertNotIn("pip install", runtime)
         self.assertNotIn("requirements.txt", runtime)
-        self.assertIn("name: trusted-micropython-runtime", runtime)
+        self.assertIn("name: trusted-micropython-runtime-${{ github.run_attempt }}", runtime)
 
         build = job("build")
         self.assertIn("package_browser.py", build)
@@ -154,7 +154,7 @@ class PreviewWorkflowContractTests(unittest.TestCase):
                       (ROOT / "web/tools/package_browser.py").read_text())
         finalize = job("finalize")
         self.assertIn("needs: [validate, build, trusted_runtime, verify]", finalize)
-        self.assertIn("name: trusted-micropython-runtime", finalize)
+        self.assertIn("name: ${{ needs.trusted_runtime.outputs.runtime_name }}", finalize)
         self.assertIn("replace_glue(extracted", (ROOT / "web/tools/publish_preview.py").read_text())
 
         verify = job("verify")
@@ -273,6 +273,24 @@ class PreviewWorkflowContractTests(unittest.TestCase):
         staging = (ROOT / "web/tools/stage_pages_site.py").read_text()
         self.assertIn('("pr", "status")', staging)
         self.assertNotIn(".preview-state", staging)
+
+    def test_reruns_use_producer_attempt_artifact_names(self):
+        for producer, output, prefix in (
+                ("build", "browser_name", "browser-preview-payload"),
+                ("trusted_runtime", "runtime_name", "trusted-micropython-runtime")):
+            with self.subTest(producer=producer):
+                name = prefix + "-${{ github.run_attempt }}"
+                self.assertIn(f"{output}: {name}", job(producer))
+                self.assertIn(f"name: {name}", job(producer))
+                download = "name: ${{ needs." + producer + ".outputs." + output + " }}"
+                for consumer in ("verify", "finalize"):
+                    self.assertIn(download, job(consumer))
+                    self.assertNotIn(f"name: {name}", job(consumer))
+                self.assertNotIn(f"name: {prefix}\n", WORKFLOW)
+        finalize = job("finalize")
+        self.assertIn("name: github-pages-${{ github.run_attempt }}", finalize)
+        self.assertIn("artifact_name: github-pages-${{ github.run_attempt }}", finalize)
+        self.assertNotIn("overwrite: true", WORKFLOW)
 
     def test_only_latest_firmware_artifact_is_retained_per_pr(self):
         build = job("build")
