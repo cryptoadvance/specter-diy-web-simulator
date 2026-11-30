@@ -488,3 +488,9 @@ Pages. When firmware reporting is enabled, the latest exact-SHA status must be
 successful, originate from the firmware status App's bot and link to the reused
 successful workflow run. Set `SPECTER_FIRMWARE_STATUS_BOT_LOGIN` only if the App
 slug differs from `specter-firmware-status[bot]`. Uncertainty triggers a rebuild.
+
+Approval and auto-mode jobs read public state without a Git credential and set
+`GH_TOKEN` only for persistence. The writer restricts changed paths to the
+current PR (or evictions by the publisher) and pushes only to the official
+`gh-pages` branch. The job-level `contents: write` permission remains repository
+wide; enforce the actual authorization boundary with branch/ruleset protection.

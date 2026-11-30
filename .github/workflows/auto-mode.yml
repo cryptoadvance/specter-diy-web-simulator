@@ -25,7 +25,6 @@ jobs:
     permissions:
       contents: write
     env:
-      GH_TOKEN: ${{ github.token }}
       PR_NUMBER: ${{ inputs.pr_number }}
       PAGES_DIR: ${{ github.workspace }}/pages
     concurrency:
@@ -52,7 +51,9 @@ jobs:
 
       - name: Persist PR comment state
         if: always() && steps.state.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           if [ -f "pages/.preview-state/pr/$PR_NUMBER.json" ]; then
-            bash web/tools/commit_comment_state.sh
+            bash web/tools/commit_comment_state.sh --single-pr
           fi
