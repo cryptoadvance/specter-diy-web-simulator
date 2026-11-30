@@ -10,7 +10,7 @@ import re
 import sys
 
 from publish_preview import _load_state, _validate_live_pr, _write_json
-from validate_preview_request import parse_time, canonical_time
+from validate_preview_request import parse_time, canonical_time, preview_revision
 
 
 MARKER = "<!-- specter-web-simulator-preview -->"
@@ -104,7 +104,8 @@ def find_managed_comments(repository, number, login, token, state, request_fn=ap
 def _valid_success(item, number, site_base, simulator_repository):
     sha = item.get("head_sha", "")
     preview = item.get("preview_url", "")
-    expected_preview = site_base + f"pr/{number}/{sha}/"
+    revision = preview_revision(sha, item.get("workflow_run_id"), item.get("run_attempt"))
+    expected_preview = site_base + f"pr/{number}/{revision}/"
     evicted = item.get("preview_evicted") is True
     if (not SHA_RE.fullmatch(sha) or
             (evicted and preview is not None) or

@@ -20,9 +20,9 @@ specter-diy PR event
 ```
 
 The official preview URL for a PR includes its full source commit SHA, for
-example `https://cryptoadvance.github.io/specter-diy-web-simulator/pr/45/<sha>/`.
+example `https://cryptoadvance.github.io/specter-diy-web-simulator/pr/45/<sha>-<run-id>-<attempt>/`.
 A paired fork uses the matching owner, for example
-`https://alice.github.io/specter-diy-web-simulator/pr/12/<sha>/`.
+`https://alice.github.io/specter-diy-web-simulator/pr/12/<sha>-<run-id>-<attempt>/`.
 
 **Experimental development build. Never enter a real seed phrase or use real
 funds.** The firmware and browser build are not official releases. A preview
@@ -365,8 +365,8 @@ only when the visitor expands the panel (or explicitly enables
 `?virtual-host=1`). PR previews keep the panel visible but explain that the local
 connection is disabled there; their stricter CSP remains in force.
 
-Successful PR previews use commit-specific paths `/pr/<N>/<full-head-sha>/`.
-After a newer preview has been built successfully, the trusted publisher removes
+Successful PR previews use immutable build-attempt paths `/pr/<N>/<full-head-sha>-<run-id>-<attempt>/`.
+Each rebuild has a distinct URL, even for the same source commit; the simulator revision remains in the verified provenance. No legacy preview adoption is needed before rollout. After a newer preview has been built successfully, the trusted publisher removes
 the older browser pages for that PR, so only its latest successful preview URL
 remains online. A failed or cancelled build keeps the last successful page.
 The publisher retains its provenance and firmware link in

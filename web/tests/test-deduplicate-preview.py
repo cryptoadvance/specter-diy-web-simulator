@@ -30,7 +30,7 @@ class DeduplicationTests(unittest.TestCase):
                           successful_previews=[dict(head_sha=HEAD, simulator_sha=SIM,
                               source_repository=self.request["head_repository"], request_id="original",
                               workflow_run_id=10, run_attempt=1, source_updated_at=TIME,
-                              preview_url=f"https://cryptoadvance.github.io/specter-diy-web-simulator/pr/440/{HEAD}/",
+                              preview_url=f"https://cryptoadvance.github.io/specter-diy-web-simulator/pr/440/{HEAD}-10-1/",
                               firmware_url=f"https://github.com/{REPO}/actions/runs/10/artifacts/20")])
         self.prior = dict(id=10, run_attempt=1, status="completed", conclusion="success",
                           path=".github/workflows/preview.yml", event="workflow_dispatch", head_sha=SIM)

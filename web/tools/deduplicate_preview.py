@@ -8,7 +8,7 @@ import json
 import os
 import re
 
-from validate_preview_request import parse_time
+from validate_preview_request import parse_time, preview_revision
 
 
 STATUS_CONTEXT = "specter/firmware-build"
@@ -60,7 +60,8 @@ def current_firmware_status(request, repository, prior_id, token, request_fn, bo
 def published_preview_available(request, repository, simulator_sha, state, preview, run_id, page_fn):
     owner, name = repository.split("/", 1)
     site = f"https://{owner.lower()}.github.io/{name}/"
-    preview_url = site + f"pr/{request['pr_number']}/{request['head_sha']}/"
+    revision = preview_revision(request["head_sha"], preview["workflow_run_id"], preview["run_attempt"])
+    preview_url = site + f"pr/{request['pr_number']}/{revision}/"
     if preview["preview_url"] != preview_url:
         return False
     # Construct every URL independently of public data. A unique query reduces

@@ -532,7 +532,7 @@ jobs:
           SIMULATOR_COMMIT: ${{ github.sha }}
           SIMULATOR_REPOSITORY: ${{ github.repository }}
         run: |
-          python3 -c 'from pathlib import Path; import os; from simulator.web.browser.verify_build import verify; verify(Path(os.environ["PAGES_DIR"]) / "pr" / os.environ["PR_NUMBER"] / os.environ["EXPECTED_SHA"], os.environ["EXPECTED_SHA"], os.environ["SPECTER_SOURCE_REPOSITORY"], os.environ["SIMULATOR_COMMIT"], os.environ["SIMULATOR_REPOSITORY"])'
+          python3 -c 'from pathlib import Path; import os; from simulator.web.browser.verify_build import verify; verify(Path(os.environ["PAGES_DIR"]) / "pr" / os.environ["PR_NUMBER"] / "-".join((os.environ["EXPECTED_SHA"], os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"])), os.environ["EXPECTED_SHA"], os.environ["SPECTER_SOURCE_REPOSITORY"], os.environ["SIMULATOR_COMMIT"], os.environ["SIMULATOR_REPOSITORY"])'
       - name: Run trusted Web Simulator Python and provenance tests
         env:
           EXPECTED_SHA: ${{ needs.validate.outputs.head_sha }}
@@ -548,7 +548,7 @@ jobs:
           done
       - name: Serve the composed preview for browser and transport tests
         run: |
-          python3 -m http.server 8765 --directory "$PAGES_DIR/pr/$PR_NUMBER/$HEAD_SHA" > /tmp/specter-browser.log 2>&1 &
+          python3 -m http.server 8765 --directory "$PAGES_DIR/pr/$PR_NUMBER/$HEAD_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" > /tmp/specter-browser.log 2>&1 &
           echo $! > /tmp/specter-browser.pid
           for attempt in $(seq 1 30); do curl --fail --silent "$TEST_BASE_URL" >/dev/null && break; sleep 1; done
       - name: Run browser, compatibility, and network policy tests
@@ -561,7 +561,7 @@ jobs:
         run: |
           usb_site="$RUNNER_TEMP/specter-usb-preview"
           mkdir -p "$usb_site"
-          cp -a "$PAGES_DIR/pr/$PR_NUMBER/$HEAD_SHA/." "$usb_site/"
+          cp -a "$PAGES_DIR/pr/$PR_NUMBER/$HEAD_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/." "$usb_site/"
           cp simulator/web/index.html "$usb_site/index.html"
           python3 -m http.server 8766 --directory "$usb_site" > /tmp/specter-usb-site.log 2>&1 &
           for attempt in $(seq 1 30); do curl --fail --silent http://127.0.0.1:8766/ >/dev/null && break; sleep 1; done

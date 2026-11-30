@@ -14,7 +14,7 @@ SERVICE = "alice/specter-diy-web-simulator"
 
 
 def add_preview(root: Path, number: int, sha: str, updated: str, payload_bytes: int = 4096):
-    route = root / "pr" / str(number) / sha
+    route = root / "pr" / str(number) / f"{sha}-123-1"
     route.mkdir(parents=True)
     (route / "index.html").write_bytes(b"x" * payload_bytes)
     record = {
@@ -22,7 +22,7 @@ def add_preview(root: Path, number: int, sha: str, updated: str, payload_bytes: 
         "request_id": f"specter-pr-{number}-{sha}-123-1",
         "source_updated_at": updated,
         "source_repository": "bob/specter-diy",
-        "preview_url": f"https://alice.github.io/specter-diy-web-simulator/pr/{number}/{sha}/",
+        "preview_url": f"https://alice.github.io/specter-diy-web-simulator/pr/{number}/{sha}-123-1/",
         "firmware_url": f"https://github.com/{SERVICE}/actions/runs/123/artifacts/{number}",
         "run_url": f"https://github.com/{SERVICE}/actions/runs/123",
         "workflow_run_id": 123,

@@ -35,10 +35,10 @@ def request(action="build"):
 def state(req, outcome="success", history=None):
     preview = {
         "head_sha": req["head_sha"],
-        "preview_url": "https://cryptoadvance.github.io/specter-diy-web-simulator/pr/12/" + HEAD_SHA + "/",
+        "preview_url": "https://cryptoadvance.github.io/specter-diy-web-simulator/pr/12/" + HEAD_SHA + "-99-1/",
         "firmware_url": "https://github.com/" + SERVICE + "/actions/runs/99/artifacts/123",
         "run_url": "https://github.com/" + SERVICE + "/actions/runs/99",
-        "workflow_run_id": 99,
+        "workflow_run_id": 99, "run_attempt": 1,
     }
     return {
         "latest_request_id": req["request_id"],
