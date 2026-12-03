@@ -12,7 +12,7 @@ specter-diy PR event
                                                      specter-diy-web-simulator
                                                        ├─ validate live PR
                                                        ├─ untrusted runner: firmware + WASM/data + tests
-                                                       ├─ fresh trusted runner: JS from exact base SHA
+                                                       ├─ fresh restricted runner: base C/tooling + PR src modules → JS glue
                                                        ├─ GitHub App reports firmware status on exact source SHA
                                                        ├─ finalizer: validate and combine artifacts
                                                        ├─ publish immutable Pages preview + trusted state
@@ -398,15 +398,27 @@ The untrusted job builds firmware and WebAssembly from the exact PR head SHA.
 Its browser archive contains only `micropython.wasm` and `micropython.data`;
 the PR-generated `micropython.js` is checked locally during that job but is
 never included in the artifact. A separate fresh runner checks out the exact
-live PR base SHA and trusted Web Simulator tooling, builds the browser runtime,
-and uploads only `micropython.js` with its provenance. The trusted finalizer
-checks both artifacts, binds them to the live base/head SHAs, then combines the
-trusted JavaScript with the validated PR WebAssembly/data. It checks exact file
-allowlists, paths, file types, hashes, manifests, and provenance; safe
-extraction rejects traversal, absolute paths, symlinks, executables, malformed
-archives, and unexpected files. Artifact contents are never executed during
-publication. The final JavaScript and WebAssembly are loaded by the visitor's
-browser as the preview.
+live PR base SHA, the trusted Web Simulator tooling, and only the PR's `src/`
+Python modules that MicroPython freezes into the browser build. A trusted helper
+copies those regular `.py` files into the base checkout, regenerates
+`src/git_info.py` with the base commit's generator and the validated PR SHA, and
+records a hash of the resulting frozen source tree. It does not import or run
+PR Python, Makefiles, C code, or submodules. The pinned build then generates
+JavaScript using the base C sources and build system with the same frozen Python
+inputs as the PR WebAssembly. Runtime provenance records both the base build
+source and the PR frozen-source SHA/tree hash; the finalizer verifies both
+before composing the browser artifacts. Only `src/` comes from the PR head;
+other Specter source and build inputs remain at the base SHA. PRs that change
+browser-relevant files outside `src/` need corresponding source selection before
+their previews can represent those changes accurately.
+
+The trusted finalizer checks both artifacts, binds them to the live base/head
+SHAs, then combines the generated JavaScript with the validated PR
+WebAssembly/data. It checks exact file allowlists, paths, file types, hashes,
+manifests, and provenance; safe extraction rejects traversal, absolute paths,
+symlinks, executables, malformed archives, and unexpected files. Artifact
+contents are never executed during publication. The final JavaScript and
+WebAssembly are loaded by the visitor's browser as the preview.
 
 ## Security boundary and trade-off
 
@@ -416,15 +428,21 @@ Python, submodules, tests, generated files, and build artifacts. It has only
 and no `id-token: write`. PR-controlled code cannot read the dispatch token or
 the Specter PR-comment token.
 
-The trusted runtime job uses a separate fresh runner, has only `contents: read`,
-and never checks out the PR head. It builds JavaScript from the validated base
-commit and trusted Web Simulator code. The finalizer alone receives
-`contents: write`, `pages: write`, and `id-token: write`, plus read access to
-the workflow artifacts and PR metadata. It parses both artifacts as files and
-publishes only the allowlisted WASM/data and trusted runtime JavaScript with
-the default-branch shell. It does not run scripts, Python, or JavaScript from
-an artifact. The `gh-pages` branch is the persistent complete tree; GitHub
-Pages deploys it from a Pages artifact created by the trusted finalizer.
+The trusted runtime job uses a separate fresh runner and has only `contents: read`.
+It checks out the validated PR head with sparse checkout limited to `src/`; it
+does not check out PR build files, Makefiles, C modules, or submodules. A helper
+from the pinned Web Simulator checkout treats the Python files as build data
+and copies them into the exact base checkout before invoking the base's trusted
+metadata generator and the pinned browser build. It executes no PR-controlled
+build script. Provenance binds the generated
+JavaScript to both the base build source and the PR frozen-source tree. The
+finalizer alone receives `contents: write`, `pages: write`, and `id-token: write`,
+plus read access to the workflow artifacts and PR metadata. It parses both
+artifacts as files and publishes only the allowlisted WASM/data and compatible
+generated JavaScript with the default-branch shell. It does not run scripts,
+Python, or JavaScript from an artifact. The `gh-pages` branch is the persistent
+complete tree; GitHub Pages deploys it from a Pages artifact created by the
+trusted finalizer.
 
 This makes the Web Simulator default branch a stronger trust root: a malicious
 change merged there could publish deceptive previews, serve malicious browser

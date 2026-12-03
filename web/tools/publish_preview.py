@@ -28,6 +28,7 @@ MAX_BROWSER_ARCHIVE = 160 * 1024 * 1024
 MAX_FIRMWARE_FILE = 32 * 1024 * 1024
 MAX_RUNTIME_SIZE = 20_000_000
 REPOSITORY_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
+TREE_SHA_RE = re.compile(r"[a-f0-9]{64}\Z")
 
 
 def _json_object(data: bytes | str) -> dict:
@@ -324,7 +325,7 @@ def _validate_trusted_runtime(directory: Path, request: dict,
         raise ValueError("Trusted runtime manifest exceeds size limit")
     runtime = _json_object(runtime_manifest_path.read_bytes())
     expected = {
-        "schema": 1,
+        "schema": 2,
         "kind": "trusted-browser-runtime",
         "base_repository": request["base_repository"],
         "base_sha": request["base_sha"],
@@ -339,6 +340,22 @@ def _validate_trusted_runtime(directory: Path, request: dict,
                 raise ValueError(f"Trusted runtime provenance mismatch: {key}")
         elif actual != value:
             raise ValueError(f"Trusted runtime provenance mismatch: {key}")
+    frozen_source = runtime.get("frozen_source")
+    if (not isinstance(frozen_source, dict) or
+            set(frozen_source) != {"repository", "commit", "path", "file_count", "tree_sha256"}):
+        raise ValueError("Trusted runtime provenance has an invalid frozen source record")
+    if (not isinstance(frozen_source.get("repository"), str) or
+            frozen_source["repository"].lower() != request["head_repository"].lower()):
+        raise ValueError("Trusted runtime frozen source repository mismatch")
+    if frozen_source.get("commit") != request["head_sha"]:
+        raise ValueError("Trusted runtime frozen source commit mismatch")
+    if frozen_source.get("path") != "src":
+        raise ValueError("Trusted runtime frozen source path mismatch")
+    if (type(frozen_source.get("file_count")) is not int or
+            frozen_source["file_count"] < 1 or
+            not isinstance(frozen_source.get("tree_sha256"), str) or
+            not TREE_SHA_RE.fullmatch(frozen_source["tree_sha256"])):
+        raise ValueError("Trusted runtime frozen source hash is invalid")
     files = runtime.get("files")
     if not isinstance(files, dict) or set(files) != {"micropython.js"}:
         raise ValueError("Trusted runtime provenance has an unexpected file list")
@@ -354,6 +371,7 @@ def _validate_trusted_runtime(directory: Path, request: dict,
             "commit": request["base_sha"],
             "ref": request["base_ref"],
         },
+        "frozen_source": frozen_source,
         "simulator": {"repository": simulator_repository, "commit": simulator_sha},
         "artifact": {"bytes": len(js), "sha256": digest},
     }

@@ -126,7 +126,7 @@ class PreviewWorkflowContractTests(unittest.TestCase):
         self.assertIn("verify_machine_user(token, expected_login, request_fn)", reporter)
         self.assertIn("report_capacity_evictions", reporter)
 
-    def test_trusted_javascript_is_built_from_base_on_a_separate_runner(self):
+    def test_trusted_javascript_uses_base_build_with_exact_pr_src_modules(self):
         runtime = job("trusted_runtime")
         self.assertIn("runs-on: ubuntu-24.04", runtime)
         self.assertIn("needs: [validate, report_firmware_pending]", runtime)
@@ -136,12 +136,22 @@ class PreviewWorkflowContractTests(unittest.TestCase):
         self.assertNotIn("contents: write", runtime)
         self.assertNotIn("secrets.", runtime)
         self.assertIn("ref: ${{ needs.validate.outputs.base_sha }}", runtime)
+        self.assertIn("repository: ${{ needs.validate.outputs.base_repository }}", runtime)
+        self.assertIn("repository: ${{ needs.validate.outputs.head_repository }}", runtime)
+        self.assertIn("ref: ${{ needs.validate.outputs.head_sha }}", runtime)
+        self.assertIn("sparse-checkout-cone-mode: false", runtime)
+        self.assertIn("            /src/", runtime)
+        self.assertIn("submodules: false", runtime)
         self.assertIn("SIMULATOR_COMMIT: ${{ github.sha }}", runtime)
-        self.assertIn("SPECTER_GIT_COMMIT: ${{ needs.validate.outputs.head_sha }}", runtime)
-        self.assertIn("python3 tools/embed_git_info.py", runtime)
+        self.assertIn("prepare_trusted_browser_source.py", runtime)
+        self.assertIn("FROZEN_SOURCE_MANIFEST", runtime)
+        self.assertNotIn("make unix disco", runtime)
+        self.assertIn("SPECTER_GIT_COMMIT", (ROOT / "web/tools/prepare_trusted_browser_source.py").read_text())
+        self.assertIn("frozen_source", (ROOT / "web/tools/package_trusted_runtime.py").read_text())
+        self.assertIn("frozen_source", (ROOT / "web/tools/publish_preview.py").read_text())
         self.assertLess(
-            runtime.index("python3 tools/embed_git_info.py"),
-            runtime.index("Build trusted JavaScript from the exact validated base SHA"),
+            runtime.index("prepare_trusted_browser_source.py"),
+            runtime.index("Build trusted JavaScript against validated PR src modules"),
         )
         self.assertIn("package_trusted_runtime.py", runtime)
         self.assertNotIn("pip install", runtime)

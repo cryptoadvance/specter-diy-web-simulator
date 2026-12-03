@@ -329,7 +329,7 @@ jobs:
         run: python3 web/tools/report_firmware_status.py
 
   trusted_runtime:
-    name: Build trusted JavaScript runtime from the PR base
+    name: Build trusted JavaScript runtime with PR src modules
     needs: [validate, report_firmware_pending]
     if: >-
       ${{ !cancelled() &&
@@ -352,12 +352,16 @@ jobs:
       BASE_REPOSITORY: ${{ needs.validate.outputs.base_repository }}
       BASE_SHA: ${{ needs.validate.outputs.base_sha }}
       BASE_REF: ${{ needs.validate.outputs.base_ref }}
+      HEAD_REPOSITORY: ${{ needs.validate.outputs.head_repository }}
+      HEAD_SHA: ${{ needs.validate.outputs.head_sha }}
       SIMULATOR_REPOSITORY: ${{ github.repository }}
       SIMULATOR_SHA: ${{ github.sha }}
       SIMULATOR_COMMIT: ${{ github.sha }}
       SPECTER_SRC: ${{ github.workspace }}/specter-diy
+      PR_SOURCE_DIR: ${{ github.workspace }}/specter-pr
       SIMULATOR_WEB_DIR: ${{ github.workspace }}/simulator/web
       TRUSTED_RUNTIME_DIR: ${{ github.workspace }}/trusted-runtime-artifact
+      FROZEN_SOURCE_MANIFEST: ${{ github.workspace }}/trusted-frozen-source.json
     steps:
       - name: Check out pinned trusted Web Simulator tooling
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4 pinned commit
@@ -381,10 +385,31 @@ jobs:
           submodules: recursive
           fetch-depth: 0
           persist-credentials: false
+      - name: Check out only the validated PR frozen Python source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4 pinned commit
+        with:
+          repository: ${{ needs.validate.outputs.head_repository }}
+          ref: ${{ needs.validate.outputs.head_sha }}
+          path: specter-pr
+          sparse-checkout: |
+            /src/
+          sparse-checkout-cone-mode: false
+          submodules: false
+          persist-credentials: false
       - name: Set up Python
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.11'
+      - name: Prepare trusted base build with validated PR src modules
+        run: >-
+          python3 simulator/web/tools/prepare_trusted_browser_source.py
+          --base-source "$SPECTER_SRC"
+          --pr-source "$PR_SOURCE_DIR"
+          --manifest "$FROZEN_SOURCE_MANIFEST"
+          --base-repository "$BASE_REPOSITORY"
+          --base-sha "$BASE_SHA"
+          --head-repository "$HEAD_REPOSITORY"
+          --head-sha "$HEAD_SHA"
       - name: Set up Node.js for Emscripten
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
@@ -410,19 +435,13 @@ jobs:
           test "$(git -C simulator/.browser-work/emsdk rev-parse HEAD)" = "$(cat simulator/.preview-config/emsdk-commit)"
           simulator/.browser-work/emsdk/emsdk install 3.1.74
           simulator/.browser-work/emsdk/emsdk activate 3.1.74
-      # The untrusted firmware build's `make disco` freezes src/git_info.py
-      # with HEAD_SHA. Recreate that generated module using only the base's
-      # trusted generator so Emscripten's JS and the PR WASM share one layout.
-      - name: Recreate trusted frozen source metadata for the validated PR head
-        working-directory: specter-diy
-        env:
-          SPECTER_GIT_COMMIT: ${{ needs.validate.outputs.head_sha }}
-        run: python3 tools/embed_git_info.py
-      - name: Build trusted JavaScript from the exact validated base SHA
+      - name: Build trusted JavaScript against validated PR src modules
         env:
           SPECTER_SOURCE_REPOSITORY: ${{ needs.validate.outputs.base_repository }}
         run: bash simulator/web/browser/build-browser.sh
       - name: Package the trusted JavaScript runtime with provenance
+        env:
+          FROZEN_SOURCE_DIR: ${{ github.workspace }}/specter-diy/src
         run: python3 simulator/web/tools/package_trusted_runtime.py
       - name: Upload trusted JavaScript runtime
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

@@ -20,6 +20,7 @@ SERVICE = "alice/specter-diy-web-simulator"
 SOURCE = "bob/specter-diy"
 SHA = "a" * 40
 SIM_SHA = "b" * 40
+FROZEN_TREE_SHA = "c" * 64
 BASE_SHA = "d" * 40
 UPDATED = "2026-09-30T12:00:00.000000Z"
 ARTIFACTS = ("micropython.wasm", "micropython.data")
@@ -169,19 +170,30 @@ def trusted_runtime_artifact(path: Path, req: dict, tamper=None) -> None:
     js = b"trusted-runtime-js"
     (path / "micropython.js").write_bytes(js)
     runtime = {
-        "schema": 1,
+        "schema": 2,
         "kind": "trusted-browser-runtime",
         "base_repository": req["base_repository"],
         "base_sha": req["base_sha"],
         "base_ref": req["base_ref"],
         "simulator_repository": SERVICE,
         "simulator_sha": SIM_SHA,
+        "frozen_source": {
+            "repository": req["head_repository"],
+            "commit": req["head_sha"],
+            "path": "src",
+            "file_count": 1,
+            "tree_sha256": FROZEN_TREE_SHA,
+        },
         "files": {"micropython.js": {"bytes": len(js), "sha256": sha256(js).hexdigest()}},
     }
     if tamper == "wrong-base":
         runtime["base_sha"] = "e" * 40
     elif tamper == "fake-hash":
         runtime["files"]["micropython.js"]["sha256"] = "0" * 64
+    elif tamper == "wrong-frozen-source":
+        runtime["frozen_source"]["commit"] = "d" * 40
+    elif tamper == "fake-frozen-source-hash":
+        runtime["frozen_source"]["tree_sha256"] = "not-a-sha256"
     (path / "runtime.json").write_text(json.dumps(runtime), encoding="utf-8")
 
 
@@ -282,9 +294,10 @@ class PreviewPublisherTests(unittest.TestCase):
             "bytes": len(js), "sha256": sha256(js).hexdigest(),
         })
         self.assertEqual(info["trusted_runtime"]["source"]["commit"], BASE_SHA)
+        self.assertEqual(info["trusted_runtime"]["frozen_source"]["commit"], req["head_sha"])
 
     def test_trusted_runtime_provenance_and_hash_must_match(self):
-        for tamper in ("wrong-base", "fake-hash"):
+        for tamper in ("wrong-base", "fake-hash", "wrong-frozen-source", "fake-frozen-source-hash"):
             with self.subTest(tamper=tamper):
                 shutil.rmtree(self.pages / ".preview-state", ignore_errors=True)
                 shutil.rmtree(self.pages / "status", ignore_errors=True)
@@ -393,6 +406,7 @@ class PreviewPublisherTests(unittest.TestCase):
         third = request(sha="d" * 40, updated="2026-10-02T12:00:00.000000Z", run_id=103)
         browser_archive(self.archive, second)
         firmware_artifact(self.firmware, second)
+        trusted_runtime_artifact(self.runtime, second)
         result = publisher.publish(
             second, self.pages, self.archive, self.firmware, self.runtime, self.trusted, "success",
             SERVICE, SIM_SHA, 202, 1,
@@ -425,6 +439,7 @@ class PreviewPublisherTests(unittest.TestCase):
         b = request(sha="c" * 40, updated="2026-10-01T12:00:00.000000Z", run_id=102)
         browser_archive(self.archive, b)
         firmware_artifact(self.firmware, b)
+        trusted_runtime_artifact(self.runtime, b)
         result_b = publisher.publish(b, self.pages, self.archive, self.firmware, self.runtime, self.trusted,
                                      "success", SERVICE, SIM_SHA, 202, 1,
                                      f"https://github.com/{SERVICE}/actions/runs/202/artifacts/124",
@@ -435,6 +450,7 @@ class PreviewPublisherTests(unittest.TestCase):
         c = request(sha="d" * 40, updated="2026-10-02T12:00:00.000000Z", run_id=103)
         browser_archive(self.archive, c)
         firmware_artifact(self.firmware, c)
+        trusted_runtime_artifact(self.runtime, c)
         result_c = publisher.publish(c, self.pages, self.archive, self.firmware, self.runtime, self.trusted,
                                      "success", SERVICE, SIM_SHA, 203, 1,
                                      f"https://github.com/{SERVICE}/actions/runs/203/artifacts/125",
@@ -482,6 +498,7 @@ class PreviewPublisherTests(unittest.TestCase):
         newest = request(sha="c" * 40, updated="2026-10-01T12:00:00.000000Z", run_id=102)
         browser_archive(self.archive, newest)
         firmware_artifact(self.firmware, newest)
+        trusted_runtime_artifact(self.runtime, newest)
         publisher.publish(newest, self.pages, self.archive, self.firmware, self.runtime, self.trusted,
                           "success", SERVICE, SIM_SHA, 202, 1,
                           f"https://github.com/{SERVICE}/actions/runs/202/artifacts/123",
