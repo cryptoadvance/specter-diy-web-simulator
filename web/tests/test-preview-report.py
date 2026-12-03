@@ -35,10 +35,10 @@ def request(action="build"):
 def state(req, outcome="success", history=None):
     preview = {
         "head_sha": req["head_sha"],
-        "preview_url": "https://cryptoadvance.github.io/specter-diy-web-simulator/pr/12/" + HEAD_SHA + "/",
+        "preview_url": "https://cryptoadvance.github.io/specter-diy-web-simulator/pr/12/" + HEAD_SHA + "-99-1/",
         "firmware_url": "https://github.com/" + SERVICE + "/actions/runs/99/artifacts/123",
         "run_url": "https://github.com/" + SERVICE + "/actions/runs/99",
-        "workflow_run_id": 99,
+        "workflow_run_id": 99, "run_attempt": 1,
     }
     return {
         "latest_request_id": req["request_id"],
@@ -85,6 +85,8 @@ class MachineUserReporterTests(unittest.TestCase):
             return {"type": "User", "login": USER}
         if method == "GET" and path.startswith("/repos/" + BASE + "/issues/12/comments?"):
             return self.comments
+        if method == "GET" and path == f"/repos/{BASE}/issues/comments/11":
+            return {**self.comments[0], "issue_url": f"https://api.github.com/repos/{BASE}/issues/12"}
         if method == "POST":
             return {"id": 51, "user": {"login": USER}}
         if method == "PATCH":
@@ -121,6 +123,14 @@ class MachineUserReporterTests(unittest.TestCase):
         self.assertIn("Use dedicated test hardware for firmware builds", body)
         self.assertIn(MARKER, body)
         self.assertNotIn("### Latest", body)
+
+    def test_indexed_card_does_not_scan_comments(self):
+        st = state(request())
+        st["comment_state"] = {"bot_comment_id": 11}
+        self.state_path.write_text(json.dumps(st))
+        self.invoke()
+        self.assertFalse(any("/issues/12/comments?" in path for _, path, *_ in self.calls))
+        self.assertEqual(json.loads(self.state_path.read_text())["comment_state"]["bot_comment_id"], 11)
 
     def test_no_existing_comment_creates_exactly_one(self):
         req = request()

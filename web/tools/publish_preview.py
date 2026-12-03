@@ -16,7 +16,7 @@ import shutil
 import sys
 import tarfile
 
-from validate_preview_request import fetch_pull, parse_time, canonical_time
+from validate_preview_request import fetch_pull, parse_time, canonical_time, preview_revision
 from preview_csp import restrict_preview_csp
 from firmware_artifact_names import firmware_filenames
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "browser"))
@@ -28,6 +28,7 @@ MAX_BROWSER_ARCHIVE = 160 * 1024 * 1024
 MAX_FIRMWARE_FILE = 32 * 1024 * 1024
 MAX_RUNTIME_SIZE = 20_000_000
 REPOSITORY_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
+TREE_SHA_RE = re.compile(r"[a-f0-9]{64}\Z")
 
 
 def _json_object(data: bytes | str) -> dict:
@@ -88,7 +89,7 @@ def _remove_tree(root: Path, target: Path) -> None:
     shutil.rmtree(target)
 
 
-def _remove_superseded_previews(pages: Path, pr_number: int, keep_sha: str) -> None:
+def _remove_superseded_previews(pages: Path, pr_number: int, keep_revision: str) -> None:
     """Keep only this PR's newest successful immutable preview online."""
     root = pages / "pr" / str(pr_number)
     if root.is_symlink():
@@ -99,7 +100,7 @@ def _remove_superseded_previews(pages: Path, pr_number: int, keep_sha: str) -> N
         raise ValueError("Expected a PR preview directory")
     _assert_no_symlinks(root)
     for child in root.iterdir():
-        if child.name == keep_sha:
+        if child.name == keep_revision:
             continue
         if child.is_dir():
             _remove_tree(pages, child)
@@ -324,7 +325,7 @@ def _validate_trusted_runtime(directory: Path, request: dict,
         raise ValueError("Trusted runtime manifest exceeds size limit")
     runtime = _json_object(runtime_manifest_path.read_bytes())
     expected = {
-        "schema": 1,
+        "schema": 2,
         "kind": "trusted-browser-runtime",
         "base_repository": request["base_repository"],
         "base_sha": request["base_sha"],
@@ -339,6 +340,22 @@ def _validate_trusted_runtime(directory: Path, request: dict,
                 raise ValueError(f"Trusted runtime provenance mismatch: {key}")
         elif actual != value:
             raise ValueError(f"Trusted runtime provenance mismatch: {key}")
+    frozen_source = runtime.get("frozen_source")
+    if (not isinstance(frozen_source, dict) or
+            set(frozen_source) != {"repository", "commit", "path", "file_count", "tree_sha256"}):
+        raise ValueError("Trusted runtime provenance has an invalid frozen source record")
+    if (not isinstance(frozen_source.get("repository"), str) or
+            frozen_source["repository"].lower() != request["head_repository"].lower()):
+        raise ValueError("Trusted runtime frozen source repository mismatch")
+    if frozen_source.get("commit") != request["head_sha"]:
+        raise ValueError("Trusted runtime frozen source commit mismatch")
+    if frozen_source.get("path") != "src":
+        raise ValueError("Trusted runtime frozen source path mismatch")
+    if (type(frozen_source.get("file_count")) is not int or
+            frozen_source["file_count"] < 1 or
+            not isinstance(frozen_source.get("tree_sha256"), str) or
+            not TREE_SHA_RE.fullmatch(frozen_source["tree_sha256"])):
+        raise ValueError("Trusted runtime frozen source hash is invalid")
     files = runtime.get("files")
     if not isinstance(files, dict) or set(files) != {"micropython.js"}:
         raise ValueError("Trusted runtime provenance has an unexpected file list")
@@ -354,6 +371,7 @@ def _validate_trusted_runtime(directory: Path, request: dict,
             "commit": request["base_sha"],
             "ref": request["base_ref"],
         },
+        "frozen_source": frozen_source,
         "simulator": {"repository": simulator_repository, "commit": simulator_sha},
         "artifact": {"bytes": len(js), "sha256": digest},
     }
@@ -394,6 +412,13 @@ def _load_state(path: Path) -> dict | None:
         raise ValueError("Invalid preview state record")
     try:
         state = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(state, dict):
+            raise ValueError("Invalid preview state record")
+        if "comment_state" in state and not isinstance(state["comment_state"], dict):
+            raise ValueError("Invalid comment state")
+        # A first approval/notice can precede the first build.
+        if set(state) == {"comment_state"}:
+            return state
         parse_time(state["latest_source_updated_at"])
         if not re.fullmatch(r"[a-f0-9]{40}", state["latest_source_sha"]):
             raise ValueError("Invalid SHA in preview state")
@@ -405,7 +430,7 @@ def _load_state(path: Path) -> dict | None:
 
 
 def _is_newer(request: dict, run_id: int, run_attempt: int, state: dict | None) -> bool:
-    if state is None:
+    if state is None or set(state) == {"comment_state"}:
         return True
     candidate_time = parse_time(request["source_updated_at"])
     state_time = parse_time(state["latest_source_updated_at"])
@@ -515,78 +540,6 @@ def _tree_digest(root: Path) -> str:
     return digest.hexdigest()
 
 
-def _legacy_success(pages: Path, state: dict | None, pr_number: int,
-                    simulator_repository: str, site_base: str) -> dict | None:
-    """Adopt a previously verified mutable preview once, without rewriting it."""
-    if not state or state.get("status") != "success" or state.get("latest_action") != "build":
-        return None
-    sha = state.get("latest_source_sha", "")
-    request_id = state.get("latest_request_id", "")
-    if not re.fullmatch(r"[a-f0-9]{40}", sha) or not isinstance(request_id, str):
-        return None
-    old = pages / "pr" / str(pr_number)
-    if not old.is_dir() or old.is_symlink():
-        return None
-    _assert_no_symlinks(old)
-    records = []
-    builds = old / "builds"
-    if not builds.is_dir():
-        return None
-    for info_path in builds.glob(f"*/*/{sha}/build-info.json"):
-        info = _json_object(info_path.read_bytes())
-        source = info.get("source") or {}
-        repository = source.get("repository", "")
-        simulator = info.get("simulator") or {}
-        if (not REPOSITORY_RE.fullmatch(repository) or source.get("commit") != sha or
-                not re.fullmatch(r"[a-f0-9]{40}", simulator.get("commit", "")) or
-                not info_path.is_relative_to(builds / repository / sha)):
-            continue
-        records.append((repository, simulator["commit"]))
-    if len(set(records)) != 1:
-        return None
-    source_repository, simulator_sha = records[0]
-    legacy_status_path = pages / "status" / "pr" / f"{pr_number}.json"
-    try:
-        legacy_status = _json_object(legacy_status_path.read_bytes())
-        legacy_run_url = legacy_status["run_url"]
-        legacy_run = re.fullmatch(
-            rf"https://github\.com/{re.escape(simulator_repository)}/actions/runs/([1-9][0-9]*)",
-            legacy_run_url,
-        )
-        if (legacy_status.get("status") != "success" or
-                legacy_status.get("request_id") != request_id or
-                legacy_status.get("source_sha") != sha or
-                legacy_status.get("source_repository", "").lower() != source_repository.lower() or
-                legacy_status.get("preview_url") != site_base + f"pr/{pr_number}/" or
-                not legacy_run or int(legacy_run.group(1)) != int(state.get("workflow_run_id", 0))):
-            return None
-        run_id = int(legacy_run.group(1))
-        firmware_url = _valid_firmware_url(
-            legacy_status.get("firmware_url", ""), simulator_repository, run_id
-        )
-        run_attempt = int(state.get("run_attempt", 0))
-        if run_attempt <= 0:
-            return None
-    except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
-        return None
-    immutable = pages / "pr" / str(pr_number) / sha
-    _ensure_safe_parent(pages, immutable.parent)
-    if immutable.exists():
-        return None
-    shutil.copytree(old, immutable, symlinks=False)
-    return {
-        "head_sha": sha,
-        "request_id": request_id,
-        "workflow_run_id": run_id,
-        "run_attempt": run_attempt,
-        "simulator_sha": simulator_sha,
-        "preview_url": site_base + f"pr/{pr_number}/{sha}/",
-        "firmware_url": firmware_url,
-        "run_url": legacy_run_url,
-        "source_repository": source_repository,
-    }
-
-
 def publish(request: dict, pages: Path, browser_archive: Path, firmware_dir: Path,
             trusted_runtime_dir: Path, trusted_web: Path, result: str, simulator_repository: str,
             simulator_sha: str, run_id: int, run_attempt: int, firmware_url: str,
@@ -620,11 +573,7 @@ def publish(request: dict, pages: Path, browser_archive: Path, firmware_dir: Pat
     owner, repository_name = os.environ["GITHUB_REPOSITORY"].split("/", 1)
     site_base = f"https://{owner.lower()}.github.io/{repository_name}/"
     successful = list((previous or {}).get("successful_previews", []))
-    if request["action"] != "delete" and not successful and previous and previous.get("status") == "success":
-        adopted = _legacy_success(pages, previous, request["pr_number"],
-                                  simulator_repository, site_base)
-        if adopted:
-            successful = [adopted]
+    revision = preview_revision(request["head_sha"], run_id, run_attempt)
 
     firmware_artifacts_to_prune = []
 
@@ -651,7 +600,7 @@ def publish(request: dict, pages: Path, browser_archive: Path, firmware_dir: Pat
                 _safe_extract_browser(browser_archive, extracted, request,
                                      simulator_repository, simulator_sha)
                 replace_glue(extracted, trusted_runtime_dir / "micropython.js", runtime_provenance)
-                preview = pages / "pr" / str(request["pr_number"]) / request["head_sha"]
+                preview = pages / "pr" / str(request["pr_number"]) / revision
                 staged = Path(temp) / "preview"
                 staged.mkdir()
                 _copy_trusted_shell(trusted_web, staged, request)
@@ -661,7 +610,7 @@ def publish(request: dict, pages: Path, browser_archive: Path, firmware_dir: Pat
                 _ensure_safe_parent(pages, preview.parent)
                 if preview.exists():
                     if preview.is_symlink() or not preview.is_dir() or _tree_digest(preview) != _tree_digest(staged):
-                        raise ValueError("Commit-specific preview already exists with different content")
+                        raise ValueError("Workflow-attempt preview already exists with different content")
                 else:
                     shutil.copytree(staged, preview)
                 effective = "success"
@@ -670,12 +619,12 @@ def publish(request: dict, pages: Path, browser_archive: Path, firmware_dir: Pat
             effective = "failure"
 
     run_url = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{run_id}"
-    preview_url = site_base + f"pr/{request['pr_number']}/{request['head_sha']}/"
+    preview_url = site_base + f"pr/{request['pr_number']}/{revision}/"
     if effective == "success":
         firmware_artifacts_to_prune = _firmware_artifact_references(
             successful, simulator_repository
         )
-        _remove_superseded_previews(pages, request["pr_number"], request["head_sha"])
+        _remove_superseded_previews(pages, request["pr_number"], revision)
         item = {
             "head_sha": request["head_sha"],
             "request_id": request["request_id"],
@@ -730,6 +679,11 @@ def publish(request: dict, pages: Path, browser_archive: Path, firmware_dir: Pat
         "simulator_sha": simulator_sha,
         "successful_previews": [] if effective == "deleted" else successful,
     }
+    if previous and "comment_state" in previous:
+        state["comment_state"] = previous["comment_state"].copy()
+        if effective == "deleted" and state["comment_state"].get("approval"):
+            state["comment_state"]["approval"] = {
+                **state["comment_state"]["approval"], "active": False}
     _write_json(pages, state_path, state)
     if effective != "deleted":
         _write_json(pages, pages / "status" / "pr" / f"{request['pr_number']}.json", status)
