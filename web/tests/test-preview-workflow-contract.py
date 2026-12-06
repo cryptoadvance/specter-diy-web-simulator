@@ -126,7 +126,7 @@ class PreviewWorkflowContractTests(unittest.TestCase):
         self.assertIn("verify_machine_user(token, expected_login, request_fn)", reporter)
         self.assertIn("report_capacity_evictions", reporter)
 
-    def test_trusted_javascript_is_built_from_base_on_a_separate_runner(self):
+    def test_trusted_javascript_uses_base_build_with_exact_pr_src_modules(self):
         runtime = job("trusted_runtime")
         self.assertIn("runs-on: ubuntu-24.04", runtime)
         self.assertIn("needs: [validate, report_firmware_pending]", runtime)
@@ -136,17 +136,27 @@ class PreviewWorkflowContractTests(unittest.TestCase):
         self.assertNotIn("contents: write", runtime)
         self.assertNotIn("secrets.", runtime)
         self.assertIn("ref: ${{ needs.validate.outputs.base_sha }}", runtime)
+        self.assertIn("repository: ${{ needs.validate.outputs.base_repository }}", runtime)
+        self.assertIn("repository: ${{ needs.validate.outputs.head_repository }}", runtime)
+        self.assertIn("ref: ${{ needs.validate.outputs.head_sha }}", runtime)
+        self.assertIn("sparse-checkout-cone-mode: false", runtime)
+        self.assertIn("            /src/", runtime)
+        self.assertIn("submodules: false", runtime)
         self.assertIn("SIMULATOR_COMMIT: ${{ github.sha }}", runtime)
-        self.assertIn("SPECTER_GIT_COMMIT: ${{ needs.validate.outputs.head_sha }}", runtime)
-        self.assertIn("python3 tools/embed_git_info.py", runtime)
+        self.assertIn("prepare_trusted_browser_source.py", runtime)
+        self.assertIn("FROZEN_SOURCE_MANIFEST", runtime)
+        self.assertNotIn("make unix disco", runtime)
+        self.assertIn("SPECTER_GIT_COMMIT", (ROOT / "web/tools/prepare_trusted_browser_source.py").read_text())
+        self.assertIn("frozen_source", (ROOT / "web/tools/package_trusted_runtime.py").read_text())
+        self.assertIn("frozen_source", (ROOT / "web/tools/publish_preview.py").read_text())
         self.assertLess(
-            runtime.index("python3 tools/embed_git_info.py"),
-            runtime.index("Build trusted JavaScript from the exact validated base SHA"),
+            runtime.index("prepare_trusted_browser_source.py"),
+            runtime.index("Build trusted JavaScript against validated PR src modules"),
         )
         self.assertIn("package_trusted_runtime.py", runtime)
         self.assertNotIn("pip install", runtime)
         self.assertNotIn("requirements.txt", runtime)
-        self.assertIn("name: trusted-micropython-runtime", runtime)
+        self.assertIn("name: trusted-micropython-runtime-${{ github.run_attempt }}", runtime)
 
         build = job("build")
         self.assertIn("package_browser.py", build)
@@ -154,7 +164,7 @@ class PreviewWorkflowContractTests(unittest.TestCase):
                       (ROOT / "web/tools/package_browser.py").read_text())
         finalize = job("finalize")
         self.assertIn("needs: [validate, build, trusted_runtime, verify]", finalize)
-        self.assertIn("name: trusted-micropython-runtime", finalize)
+        self.assertIn("name: ${{ needs.trusted_runtime.outputs.runtime_name }}", finalize)
         self.assertIn("replace_glue(extracted", (ROOT / "web/tools/publish_preview.py").read_text())
 
         verify = job("verify")
@@ -255,10 +265,10 @@ class PreviewWorkflowContractTests(unittest.TestCase):
         self.assertEqual(pin, "3cf3ecd58a97da0f2cc4b7586ca33abf02f68372")
         self.assertIn(f"ref: {pin}", WORKFLOW)
 
-    def test_preview_urls_are_per_commit_and_only_latest_page_is_retained(self):
+    def test_preview_urls_are_per_attempt_and_only_latest_page_is_retained(self):
         publisher = (ROOT / "web/tools/publish_preview.py").read_text()
-        self.assertIn('pages / "pr" / str(request["pr_number"]) / request["head_sha"]', publisher)
-        self.assertIn("_remove_superseded_previews(pages, request[\"pr_number\"], request[\"head_sha\"])", publisher)
+        self.assertIn('pages / "pr" / str(request["pr_number"]) / revision', publisher)
+        self.assertIn('_remove_superseded_previews(pages, request["pr_number"], revision)', publisher)
         self.assertIn('"successful_previews": [] if effective == "deleted" else successful', publisher)
         self.assertIn('"latest_run_url": run_url', publisher)
         pruner = (ROOT / "web/tools/prune_pages.py").read_text()
@@ -267,12 +277,30 @@ class PreviewWorkflowContractTests(unittest.TestCase):
         self.assertIn("prune_pages.py", WORKFLOW)
         self.assertIn("report-capacity-evictions", WORKFLOW)
         self.assertIn("PAGES_DIR", WORKFLOW)
-        self.assertIn('os.environ["PR_NUMBER"] / os.environ["EXPECTED_SHA"]', WORKFLOW)
-        self.assertIn('"$PAGES_DIR/pr/$PR_NUMBER/$HEAD_SHA"', WORKFLOW)
+        self.assertIn('os.environ["PR_NUMBER"] / "-".join((os.environ["EXPECTED_SHA"], os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"]))', WORKFLOW)
+        self.assertIn('"$PAGES_DIR/pr/$PR_NUMBER/$HEAD_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"', WORKFLOW)
         self.assertIn("workflow_run_id", publisher)
         staging = (ROOT / "web/tools/stage_pages_site.py").read_text()
         self.assertIn('("pr", "status")', staging)
         self.assertNotIn(".preview-state", staging)
+
+    def test_reruns_use_producer_attempt_artifact_names(self):
+        for producer, output, prefix in (
+                ("build", "browser_name", "browser-preview-payload"),
+                ("trusted_runtime", "runtime_name", "trusted-micropython-runtime")):
+            with self.subTest(producer=producer):
+                name = prefix + "-${{ github.run_attempt }}"
+                self.assertIn(f"{output}: {name}", job(producer))
+                self.assertIn(f"name: {name}", job(producer))
+                download = "name: ${{ needs." + producer + ".outputs." + output + " }}"
+                for consumer in ("verify", "finalize"):
+                    self.assertIn(download, job(consumer))
+                    self.assertNotIn(f"name: {name}", job(consumer))
+                self.assertNotIn(f"name: {prefix}\n", WORKFLOW)
+        finalize = job("finalize")
+        self.assertIn("name: github-pages-${{ github.run_attempt }}", finalize)
+        self.assertIn("artifact_name: github-pages-${{ github.run_attempt }}", finalize)
+        self.assertNotIn("overwrite: true", WORKFLOW)
 
     def test_only_latest_firmware_artifact_is_retained_per_pr(self):
         build = job("build")

@@ -47,6 +47,17 @@ on:
         description: PR updated_at timestamp from the source event
         type: string
         required: true
+      force_rebuild:
+        description: Explicit maintainer rebuild; do not reuse an existing preview
+        type: boolean
+        required: false
+        default: false
+
+# Serialize build, publication, and deletion for the same PR.
+concurrency:
+  group: preview-pr-${{ inputs.pr_number }}
+  cancel-in-progress: false
+  queue: max
 
 permissions:
   contents: read
@@ -56,10 +67,18 @@ jobs:
     name: Validate paired Specter PR request
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    # Serialize the live reuse check with publication and capacity eviction.
+    concurrency:
+      group: preview-publish-${{ github.repository }}
+      cancel-in-progress: false
+      queue: max
     permissions:
       contents: read
       pull-requests: read
+      actions: read
+      statuses: read
     outputs:
+      duplicate: ${{ steps.deduplicate.outputs.duplicate }}
       request_id: ${{ steps.validate.outputs.request_id }}
       action: ${{ steps.validate.outputs.action }}
       base_repository: ${{ steps.validate.outputs.base_repository }}
@@ -83,12 +102,21 @@ jobs:
           PREVIEW_INPUTS_JSON: ${{ toJSON(inputs) }}
           GH_TOKEN: ${{ github.token }}
         run: python3 web/tools/validate_preview_request.py
+      - name: Check for an already published identical build
+        id: deduplicate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE_REBUILD: ${{ inputs.force_rebuild }}
+          FIRMWARE_STATUS_ENABLED: ${{ vars.SPECTER_FIRMWARE_STATUS_ENABLED }}
+          FIRMWARE_STATUS_BOT_LOGIN: ${{ vars.SPECTER_FIRMWARE_STATUS_BOT_LOGIN }}
+        run: python3 web/tools/deduplicate_preview.py
 
   report_firmware_pending:
     name: Report Specter firmware status pending
     needs: validate
     if: >-
       needs.validate.result == 'success' &&
+      needs.validate.outputs.duplicate == 'false' &&
       needs.validate.outputs.action == 'build' &&
       needs.validate.outputs.base_repository == 'cryptoadvance/specter-diy' &&
       vars.SPECTER_FIRMWARE_STATUS_ENABLED == 'true'
@@ -129,6 +157,7 @@ jobs:
     if: >-
       ${{ !cancelled() &&
       needs.validate.result == 'success' &&
+      needs.validate.outputs.duplicate == 'false' &&
       needs.validate.outputs.action == 'build' &&
       (needs.report_firmware_pending.result == 'success' ||
        needs.report_firmware_pending.result == 'skipped') }}
@@ -144,6 +173,7 @@ jobs:
       firmware_url: ${{ steps.firmware.outputs.artifact-url }}
       firmware_name: ${{ steps.record_firmware.outputs.firmware_name }}
       firmware_build_result: ${{ steps.record_firmware.outcome }}
+      browser_name: browser-preview-payload-${{ github.run_attempt }}
     env:
       BASE_REPOSITORY: ${{ needs.validate.outputs.base_repository }}
       BASE_SHA: ${{ needs.validate.outputs.base_sha }}
@@ -244,7 +274,7 @@ jobs:
       - name: Upload browser build payload
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: browser-preview-payload
+          name: browser-preview-payload-${{ github.run_attempt }}
           path: browser-preview-payload.tar.gz
           if-no-files-found: error
           retention-days: 30
@@ -263,6 +293,7 @@ jobs:
     if: >-
       ${{ always() &&
       needs.validate.result == 'success' &&
+      needs.validate.outputs.duplicate == 'false' &&
       needs.validate.outputs.action == 'build' &&
       needs.validate.outputs.base_repository == 'cryptoadvance/specter-diy' &&
       vars.SPECTER_FIRMWARE_STATUS_ENABLED == 'true' }}
@@ -298,11 +329,12 @@ jobs:
         run: python3 web/tools/report_firmware_status.py
 
   trusted_runtime:
-    name: Build trusted JavaScript runtime from the PR base
+    name: Build trusted JavaScript runtime with PR src modules
     needs: [validate, report_firmware_pending]
     if: >-
       ${{ !cancelled() &&
       needs.validate.result == 'success' &&
+      needs.validate.outputs.duplicate == 'false' &&
       needs.validate.outputs.action == 'build' &&
       (needs.report_firmware_pending.result == 'success' ||
        needs.report_firmware_pending.result == 'skipped') }}
@@ -314,16 +346,22 @@ jobs:
       queue: max
     permissions:
       contents: read
+    outputs:
+      runtime_name: trusted-micropython-runtime-${{ github.run_attempt }}
     env:
       BASE_REPOSITORY: ${{ needs.validate.outputs.base_repository }}
       BASE_SHA: ${{ needs.validate.outputs.base_sha }}
       BASE_REF: ${{ needs.validate.outputs.base_ref }}
+      HEAD_REPOSITORY: ${{ needs.validate.outputs.head_repository }}
+      HEAD_SHA: ${{ needs.validate.outputs.head_sha }}
       SIMULATOR_REPOSITORY: ${{ github.repository }}
       SIMULATOR_SHA: ${{ github.sha }}
       SIMULATOR_COMMIT: ${{ github.sha }}
       SPECTER_SRC: ${{ github.workspace }}/specter-diy
+      PR_SOURCE_DIR: ${{ github.workspace }}/specter-pr
       SIMULATOR_WEB_DIR: ${{ github.workspace }}/simulator/web
       TRUSTED_RUNTIME_DIR: ${{ github.workspace }}/trusted-runtime-artifact
+      FROZEN_SOURCE_MANIFEST: ${{ github.workspace }}/trusted-frozen-source.json
     steps:
       - name: Check out pinned trusted Web Simulator tooling
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4 pinned commit
@@ -347,10 +385,31 @@ jobs:
           submodules: recursive
           fetch-depth: 0
           persist-credentials: false
+      - name: Check out only the validated PR frozen Python source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4 pinned commit
+        with:
+          repository: ${{ needs.validate.outputs.head_repository }}
+          ref: ${{ needs.validate.outputs.head_sha }}
+          path: specter-pr
+          sparse-checkout: |
+            /src/
+          sparse-checkout-cone-mode: false
+          submodules: false
+          persist-credentials: false
       - name: Set up Python
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.11'
+      - name: Prepare trusted base build with validated PR src modules
+        run: >-
+          python3 simulator/web/tools/prepare_trusted_browser_source.py
+          --base-source "$SPECTER_SRC"
+          --pr-source "$PR_SOURCE_DIR"
+          --manifest "$FROZEN_SOURCE_MANIFEST"
+          --base-repository "$BASE_REPOSITORY"
+          --base-sha "$BASE_SHA"
+          --head-repository "$HEAD_REPOSITORY"
+          --head-sha "$HEAD_SHA"
       - name: Set up Node.js for Emscripten
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
@@ -376,24 +435,18 @@ jobs:
           test "$(git -C simulator/.browser-work/emsdk rev-parse HEAD)" = "$(cat simulator/.preview-config/emsdk-commit)"
           simulator/.browser-work/emsdk/emsdk install 3.1.74
           simulator/.browser-work/emsdk/emsdk activate 3.1.74
-      # The untrusted firmware build's `make disco` freezes src/git_info.py
-      # with HEAD_SHA. Recreate that generated module using only the base's
-      # trusted generator so Emscripten's JS and the PR WASM share one layout.
-      - name: Recreate trusted frozen source metadata for the validated PR head
-        working-directory: specter-diy
-        env:
-          SPECTER_GIT_COMMIT: ${{ needs.validate.outputs.head_sha }}
-        run: python3 tools/embed_git_info.py
-      - name: Build trusted JavaScript from the exact validated base SHA
+      - name: Build trusted JavaScript against validated PR src modules
         env:
           SPECTER_SOURCE_REPOSITORY: ${{ needs.validate.outputs.base_repository }}
         run: bash simulator/web/browser/build-browser.sh
       - name: Package the trusted JavaScript runtime with provenance
+        env:
+          FROZEN_SOURCE_DIR: ${{ github.workspace }}/specter-diy/src
         run: python3 simulator/web/tools/package_trusted_runtime.py
       - name: Upload trusted JavaScript runtime
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: trusted-micropython-runtime
+          name: trusted-micropython-runtime-${{ github.run_attempt }}
           path: trusted-runtime-artifact/
           if-no-files-found: error
           retention-days: 30
@@ -404,6 +457,7 @@ jobs:
     if: >-
       ${{ !cancelled() &&
       needs.validate.result == 'success' &&
+      needs.validate.outputs.duplicate == 'false' &&
       needs.validate.outputs.action == 'build' &&
       needs.build.result == 'success' &&
       needs.trusted_runtime.result == 'success' }}
@@ -452,7 +506,7 @@ jobs:
       - name: Download browser build payload
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: browser-preview-payload
+          name: ${{ needs.build.outputs.browser_name }}
           path: browser-artifact
       - name: Download firmware artifact
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -462,7 +516,7 @@ jobs:
       - name: Download trusted JavaScript runtime
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: trusted-micropython-runtime
+          name: ${{ needs.trusted_runtime.outputs.runtime_name }}
           path: trusted-runtime-artifact
       - name: Set up Python
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
@@ -500,7 +554,7 @@ jobs:
           SIMULATOR_COMMIT: ${{ github.sha }}
           SIMULATOR_REPOSITORY: ${{ github.repository }}
         run: |
-          python3 -c 'from pathlib import Path; import os; from simulator.web.browser.verify_build import verify; verify(Path(os.environ["PAGES_DIR"]) / "pr" / os.environ["PR_NUMBER"] / os.environ["EXPECTED_SHA"], os.environ["EXPECTED_SHA"], os.environ["SPECTER_SOURCE_REPOSITORY"], os.environ["SIMULATOR_COMMIT"], os.environ["SIMULATOR_REPOSITORY"])'
+          python3 -c 'from pathlib import Path; import os; from simulator.web.browser.verify_build import verify; verify(Path(os.environ["PAGES_DIR"]) / "pr" / os.environ["PR_NUMBER"] / "-".join((os.environ["EXPECTED_SHA"], os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"])), os.environ["EXPECTED_SHA"], os.environ["SPECTER_SOURCE_REPOSITORY"], os.environ["SIMULATOR_COMMIT"], os.environ["SIMULATOR_REPOSITORY"])'
       - name: Run trusted Web Simulator Python and provenance tests
         env:
           EXPECTED_SHA: ${{ needs.validate.outputs.head_sha }}
@@ -516,7 +570,7 @@ jobs:
           done
       - name: Serve the composed preview for browser and transport tests
         run: |
-          python3 -m http.server 8765 --directory "$PAGES_DIR/pr/$PR_NUMBER/$HEAD_SHA" > /tmp/specter-browser.log 2>&1 &
+          python3 -m http.server 8765 --directory "$PAGES_DIR/pr/$PR_NUMBER/$HEAD_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" > /tmp/specter-browser.log 2>&1 &
           echo $! > /tmp/specter-browser.pid
           for attempt in $(seq 1 30); do curl --fail --silent "$TEST_BASE_URL" >/dev/null && break; sleep 1; done
       - name: Run browser, compatibility, and network policy tests
@@ -529,7 +583,7 @@ jobs:
         run: |
           usb_site="$RUNNER_TEMP/specter-usb-preview"
           mkdir -p "$usb_site"
-          cp -a "$PAGES_DIR/pr/$PR_NUMBER/$HEAD_SHA/." "$usb_site/"
+          cp -a "$PAGES_DIR/pr/$PR_NUMBER/$HEAD_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/." "$usb_site/"
           cp simulator/web/index.html "$usb_site/index.html"
           python3 -m http.server 8766 --directory "$usb_site" > /tmp/specter-usb-site.log 2>&1 &
           for attempt in $(seq 1 30); do curl --fail --silent http://127.0.0.1:8766/ >/dev/null && break; sleep 1; done
@@ -543,7 +597,7 @@ jobs:
   finalize:
     name: Publish immutable preview state and PR result
     needs: [validate, build, trusted_runtime, verify]
-    if: ${{ always() && needs.validate.result == 'success' }}
+    if: ${{ always() && needs.validate.result == 'success' && needs.validate.outputs.duplicate == 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     environment:
@@ -598,7 +652,7 @@ jobs:
         continue-on-error: true
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: browser-preview-payload
+          name: ${{ needs.build.outputs.browser_name }}
           path: browser-artifact
       - name: Download firmware artifact data
         if: needs.build.result == 'success' && needs.validate.outputs.action == 'build'
@@ -612,7 +666,7 @@ jobs:
         continue-on-error: true
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: trusted-micropython-runtime
+          name: ${{ needs.trusted_runtime.outputs.runtime_name }}
           path: trusted-runtime-artifact
       - name: Prepare persistent Pages branch
         run: |
@@ -657,10 +711,13 @@ jobs:
         uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3.0.1
         with:
           path: pages-site
+          name: github-pages-${{ github.run_attempt }}
       - name: Deploy Web Simulator Pages
         if: steps.publish.outcome == 'success'
         id: deployment
         uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4.0.5
+        with:
+          artifact_name: github-pages-${{ github.run_attempt }}
       - name: Update the single machine-user preview comment
         id: report
         if: needs.validate.outputs.base_repository == 'cryptoadvance/specter-diy' && steps.publish.outputs.applied == 'true' && steps.deployment.outcome == 'success'
@@ -700,6 +757,9 @@ jobs:
           SPECTER_PREVIEW_BOT_TOKEN: ${{ secrets.SPECTER_PREVIEW_BOT_TOKEN }}
           SPECTER_PREVIEW_BOT_LOGIN: ${{ vars.SPECTER_PREVIEW_BOT_LOGIN }}
         run: python3 simulator/web/tools/report_preview.py
+      - name: Persist managed comment IDs
+        if: always() && steps.publish.outcome == 'success' && needs.validate.outputs.base_repository == 'cryptoadvance/specter-diy'
+        run: bash simulator/web/tools/commit_comment_state.sh
       - name: Remove replaced PR firmware artifacts
         id: prune-firmware
         if: >-

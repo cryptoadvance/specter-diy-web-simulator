@@ -12,7 +12,7 @@ specter-diy PR event
                                                      specter-diy-web-simulator
                                                        ├─ validate live PR
                                                        ├─ untrusted runner: firmware + WASM/data + tests
-                                                       ├─ fresh trusted runner: JS from exact base SHA
+                                                       ├─ fresh restricted runner: base C/tooling + PR src modules → JS glue
                                                        ├─ GitHub App reports firmware status on exact source SHA
                                                        ├─ finalizer: validate and combine artifacts
                                                        ├─ publish immutable Pages preview + trusted state
@@ -20,9 +20,9 @@ specter-diy PR event
 ```
 
 The official preview URL for a PR includes its full source commit SHA, for
-example `https://cryptoadvance.github.io/specter-diy-web-simulator/pr/45/<sha>/`.
+example `https://cryptoadvance.github.io/specter-diy-web-simulator/pr/45/<sha>-<run-id>-<attempt>/`.
 A paired fork uses the matching owner, for example
-`https://alice.github.io/specter-diy-web-simulator/pr/12/<sha>/`.
+`https://alice.github.io/specter-diy-web-simulator/pr/12/<sha>-<run-id>-<attempt>/`.
 
 **Experimental development build. Never enter a real seed phrase or use real
 funds.** The firmware and browser build are not official releases. A preview
@@ -365,8 +365,8 @@ only when the visitor expands the panel (or explicitly enables
 `?virtual-host=1`). PR previews keep the panel visible but explain that the local
 connection is disabled there; their stricter CSP remains in force.
 
-Successful PR previews use commit-specific paths `/pr/<N>/<full-head-sha>/`.
-After a newer preview has been built successfully, the trusted publisher removes
+Successful PR previews use immutable build-attempt paths `/pr/<N>/<full-head-sha>-<run-id>-<attempt>/`.
+Each rebuild has a distinct URL, even for the same source commit; the simulator revision remains in the verified provenance. No legacy preview adoption is needed before rollout. After a newer preview has been built successfully, the trusted publisher removes
 the older browser pages for that PR, so only its latest successful preview URL
 remains online. A failed or cancelled build keeps the last successful page.
 The publisher retains its provenance and firmware link in
@@ -398,15 +398,27 @@ The untrusted job builds firmware and WebAssembly from the exact PR head SHA.
 Its browser archive contains only `micropython.wasm` and `micropython.data`;
 the PR-generated `micropython.js` is checked locally during that job but is
 never included in the artifact. A separate fresh runner checks out the exact
-live PR base SHA and trusted Web Simulator tooling, builds the browser runtime,
-and uploads only `micropython.js` with its provenance. The trusted finalizer
-checks both artifacts, binds them to the live base/head SHAs, then combines the
-trusted JavaScript with the validated PR WebAssembly/data. It checks exact file
-allowlists, paths, file types, hashes, manifests, and provenance; safe
-extraction rejects traversal, absolute paths, symlinks, executables, malformed
-archives, and unexpected files. Artifact contents are never executed during
-publication. The final JavaScript and WebAssembly are loaded by the visitor's
-browser as the preview.
+live PR base SHA, the trusted Web Simulator tooling, and only the PR's `src/`
+Python modules that MicroPython freezes into the browser build. A trusted helper
+copies those regular `.py` files into the base checkout, regenerates
+`src/git_info.py` with the base commit's generator and the validated PR SHA, and
+records a hash of the resulting frozen source tree. It does not import or run
+PR Python, Makefiles, C code, or submodules. The pinned build then generates
+JavaScript using the base C sources and build system with the same frozen Python
+inputs as the PR WebAssembly. Runtime provenance records both the base build
+source and the PR frozen-source SHA/tree hash; the finalizer verifies both
+before composing the browser artifacts. Only `src/` comes from the PR head;
+other Specter source and build inputs remain at the base SHA. PRs that change
+browser-relevant files outside `src/` need corresponding source selection before
+their previews can represent those changes accurately.
+
+The trusted finalizer checks both artifacts, binds them to the live base/head
+SHAs, then combines the generated JavaScript with the validated PR
+WebAssembly/data. It checks exact file allowlists, paths, file types, hashes,
+manifests, and provenance; safe extraction rejects traversal, absolute paths,
+symlinks, executables, malformed archives, and unexpected files. Artifact
+contents are never executed during publication. The final JavaScript and
+WebAssembly are loaded by the visitor's browser as the preview.
 
 ## Security boundary and trade-off
 
@@ -416,15 +428,21 @@ Python, submodules, tests, generated files, and build artifacts. It has only
 and no `id-token: write`. PR-controlled code cannot read the dispatch token or
 the Specter PR-comment token.
 
-The trusted runtime job uses a separate fresh runner, has only `contents: read`,
-and never checks out the PR head. It builds JavaScript from the validated base
-commit and trusted Web Simulator code. The finalizer alone receives
-`contents: write`, `pages: write`, and `id-token: write`, plus read access to
-the workflow artifacts and PR metadata. It parses both artifacts as files and
-publishes only the allowlisted WASM/data and trusted runtime JavaScript with
-the default-branch shell. It does not run scripts, Python, or JavaScript from
-an artifact. The `gh-pages` branch is the persistent complete tree; GitHub
-Pages deploys it from a Pages artifact created by the trusted finalizer.
+The trusted runtime job uses a separate fresh runner and has only `contents: read`.
+It checks out the validated PR head with sparse checkout limited to `src/`; it
+does not check out PR build files, Makefiles, C modules, or submodules. A helper
+from the pinned Web Simulator checkout treats the Python files as build data
+and copies them into the exact base checkout before invoking the base's trusted
+metadata generator and the pinned browser build. It executes no PR-controlled
+build script. Provenance binds the generated
+JavaScript to both the base build source and the PR frozen-source tree. The
+finalizer alone receives `contents: write`, `pages: write`, and `id-token: write`,
+plus read access to the workflow artifacts and PR metadata. It parses both
+artifacts as files and publishes only the allowlisted WASM/data and compatible
+generated JavaScript with the default-branch shell. It does not run scripts,
+Python, or JavaScript from an artifact. The `gh-pages` branch is the persistent
+complete tree; GitHub Pages deploys it from a Pages artifact created by the
+trusted finalizer.
 
 This makes the Web Simulator default branch a stronger trust root: a malicious
 change merged there could publish deceptive previews, serve malicious browser
@@ -467,3 +485,30 @@ require SharedArrayBuffer. The DIY display has a Canvas pixel bridge for
 browsers without transferable OffscreenCanvas. Chromium is covered by CI;
 Firefox and WebKit should be checked when changing the display bridge. Test
 on physical mobile devices and hardware before any release claim.
+
+### Persistent comment index
+
+Trusted publishing, approval and auto-mode jobs share the existing `gh-pages`
+`.preview-state/pr/<number>.json` record. Its `comment_state` stores the managed
+card ID and the original approval command ID, timestamp and active flag. The
+record is a pointer, not an authorization; the source dispatcher must recheck
+current command text, repository/PR identity, maintainer permission and open epoch.
+The state is excluded from the deployed site but is readable in this public Git
+repository; do not put credentials in it. All writers must use the publishing
+concurrency group and non-force pushes. Restrict writes to the trusted branch
+and trusted workflows, and drain old runs before rollout. Legacy cards without
+an ID are discovered with at most three pages; if not found, a new card may be
+created. Existing auto approvals need to be reissued after migration.
+
+The reuse check shares the Pages publishing lock and verifies the public PR
+status, preview pointer and build provenance without sending credentials to
+Pages. When firmware reporting is enabled, the latest exact-SHA status must be
+successful, originate from the firmware status App's bot and link to the reused
+successful workflow run. Set `SPECTER_FIRMWARE_STATUS_BOT_LOGIN` only if the App
+slug differs from `specter-firmware-status[bot]`. Uncertainty triggers a rebuild.
+
+Approval and auto-mode jobs read public state without a Git credential and set
+`GH_TOKEN` only for persistence. The writer restricts changed paths to the
+current PR (or evictions by the publisher) and pushes only to the official
+`gh-pages` branch. The job-level `contents: write` permission remains repository
+wide; enforce the actual authorization boundary with branch/ruleset protection.

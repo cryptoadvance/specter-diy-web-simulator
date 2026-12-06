@@ -20,6 +20,7 @@ SERVICE = "alice/specter-diy-web-simulator"
 SOURCE = "bob/specter-diy"
 SHA = "a" * 40
 SIM_SHA = "b" * 40
+FROZEN_TREE_SHA = "c" * 64
 BASE_SHA = "d" * 40
 UPDATED = "2026-09-30T12:00:00.000000Z"
 ARTIFACTS = ("micropython.wasm", "micropython.data")
@@ -169,19 +170,30 @@ def trusted_runtime_artifact(path: Path, req: dict, tamper=None) -> None:
     js = b"trusted-runtime-js"
     (path / "micropython.js").write_bytes(js)
     runtime = {
-        "schema": 1,
+        "schema": 2,
         "kind": "trusted-browser-runtime",
         "base_repository": req["base_repository"],
         "base_sha": req["base_sha"],
         "base_ref": req["base_ref"],
         "simulator_repository": SERVICE,
         "simulator_sha": SIM_SHA,
+        "frozen_source": {
+            "repository": req["head_repository"],
+            "commit": req["head_sha"],
+            "path": "src",
+            "file_count": 1,
+            "tree_sha256": FROZEN_TREE_SHA,
+        },
         "files": {"micropython.js": {"bytes": len(js), "sha256": sha256(js).hexdigest()}},
     }
     if tamper == "wrong-base":
         runtime["base_sha"] = "e" * 40
     elif tamper == "fake-hash":
         runtime["files"]["micropython.js"]["sha256"] = "0" * 64
+    elif tamper == "wrong-frozen-source":
+        runtime["frozen_source"]["commit"] = "d" * 40
+    elif tamper == "fake-frozen-source-hash":
+        runtime["frozen_source"]["tree_sha256"] = "not-a-sha256"
     (path / "runtime.json").write_text(json.dumps(runtime), encoding="utf-8")
 
 
@@ -226,7 +238,7 @@ class PreviewPublisherTests(unittest.TestCase):
 
     def test_fork_source_publishes_correct_preview_firmware_and_status(self):
         result = self.apply(request())
-        preview = self.pages / f"pr/19/{SHA}"
+        preview = self.pages / f"pr/19/{SHA}-101-1"
         self.assertEqual(result["status"], "success")
         self.assertTrue(result["applied"])
         published_html = (preview / "index.html").read_text(encoding="utf-8")
@@ -246,7 +258,7 @@ class PreviewPublisherTests(unittest.TestCase):
         status = json.loads((self.pages / "status/pr/19.json").read_text())
         self.assertEqual(status["request_id"], request()["request_id"])
         self.assertEqual(status["source_repository"], SOURCE)
-        self.assertEqual(status["preview_url"], f"https://alice.github.io/specter-diy-web-simulator/pr/19/{SHA}/")
+        self.assertEqual(status["preview_url"], f"https://alice.github.io/specter-diy-web-simulator/pr/19/{SHA}-101-1/")
         self.assertEqual(status["successful_previews"][0]["head_sha"], SHA)
         self.assertIn("artifacts/123", status["firmware_url"])
         self.assertEqual(result["firmware_artifacts_to_prune"], [])
@@ -255,10 +267,10 @@ class PreviewPublisherTests(unittest.TestCase):
         req = request()
         req["head_repository"] = BASE
         self.assertEqual(self.apply(req)["status"], "success")
-        html = (self.pages / f"pr/19/{SHA}/index.html").read_text()
+        html = (self.pages / f"pr/19/{SHA}-101-1/index.html").read_text()
         self.assertNotIn("UNTRUSTED PREVIEW FROM", html)
         self.assertNotIn("PR_PREVIEW_WARNING", html)
-        self.assertFalse((self.pages / f"pr/19/{SHA}/preview-provenance.json").exists())
+        self.assertFalse((self.pages / f"pr/19/{SHA}-101-1/preview-provenance.json").exists())
 
     def test_missing_or_duplicate_placeholder_rejects_preview(self):
         original = (self.trusted / "index.html").read_text()
@@ -273,7 +285,7 @@ class PreviewPublisherTests(unittest.TestCase):
         req = request()
         result = self.apply(req)
         self.assertEqual(result["status"], "success")
-        build = self.pages / f"pr/19/{SHA}/builds/{SOURCE}/{SHA}"
+        build = self.pages / f"pr/19/{SHA}-101-1/builds/{SOURCE}/{SHA}"
         js = (build / "micropython.js").read_bytes()
         self.assertEqual(js, b"trusted-runtime-js")
         info = json.loads((build / "build-info.json").read_text(encoding="utf-8"))
@@ -282,15 +294,16 @@ class PreviewPublisherTests(unittest.TestCase):
             "bytes": len(js), "sha256": sha256(js).hexdigest(),
         })
         self.assertEqual(info["trusted_runtime"]["source"]["commit"], BASE_SHA)
+        self.assertEqual(info["trusted_runtime"]["frozen_source"]["commit"], req["head_sha"])
 
     def test_trusted_runtime_provenance_and_hash_must_match(self):
-        for tamper in ("wrong-base", "fake-hash"):
+        for tamper in ("wrong-base", "fake-hash", "wrong-frozen-source", "fake-frozen-source-hash"):
             with self.subTest(tamper=tamper):
                 shutil.rmtree(self.pages / ".preview-state", ignore_errors=True)
                 shutil.rmtree(self.pages / "status", ignore_errors=True)
                 result = self.apply(request(), runtime_tamper=tamper)
                 self.assertEqual(result["status"], "failure")
-                self.assertFalse((self.pages / f"pr/19/{request()['head_sha']}").exists())
+                self.assertFalse((self.pages / f"pr/19/{request()['head_sha']}-101-1").exists())
 
     def test_malicious_browser_archive_paths_symlinks_and_executables_fail_closed(self):
         req = request()
@@ -302,7 +315,7 @@ class PreviewPublisherTests(unittest.TestCase):
                 shutil.rmtree(self.pages / "status", ignore_errors=True)
                 if (self.pages / "pr/19").exists():
                     shutil.rmtree(self.pages / "pr/19")
-                immutable = self.pages / f"pr/19/{SHA}"
+                immutable = self.pages / f"pr/19/{SHA}-101-1"
                 immutable.mkdir(parents=True)
                 (immutable / "old.html").write_text("last successful preview")
                 self.apply_malicious_archive(req, kind)
@@ -393,6 +406,7 @@ class PreviewPublisherTests(unittest.TestCase):
         third = request(sha="d" * 40, updated="2026-10-02T12:00:00.000000Z", run_id=103)
         browser_archive(self.archive, second)
         firmware_artifact(self.firmware, second)
+        trusted_runtime_artifact(self.runtime, second)
         result = publisher.publish(
             second, self.pages, self.archive, self.firmware, self.runtime, self.trusted, "success",
             SERVICE, SIM_SHA, 202, 1,
@@ -408,9 +422,9 @@ class PreviewPublisherTests(unittest.TestCase):
             SERVICE, SIM_SHA, 203, 1, "", "token", lambda *_: live_pr(third),
         )
         self.assertEqual(result["status"], "failure")
-        self.assertFalse((self.pages / f"pr/19/{SHA}").exists())
-        self.assertTrue((self.pages / f"pr/19/{second['head_sha']}/index.html").is_file())
-        self.assertFalse((self.pages / f"pr/19/{third['head_sha']}").exists())
+        self.assertFalse((self.pages / f"pr/19/{SHA}-101-1").exists())
+        self.assertTrue((self.pages / f"pr/19/{second['head_sha']}-202-1/index.html").is_file())
+        self.assertFalse((self.pages / f"pr/19/{third['head_sha']}-203-1").exists())
         state = json.loads((self.pages / ".preview-state/pr/19.json").read_text())
         self.assertEqual([entry["head_sha"] for entry in state["successful_previews"]],
                          [second["head_sha"]])
@@ -425,6 +439,7 @@ class PreviewPublisherTests(unittest.TestCase):
         b = request(sha="c" * 40, updated="2026-10-01T12:00:00.000000Z", run_id=102)
         browser_archive(self.archive, b)
         firmware_artifact(self.firmware, b)
+        trusted_runtime_artifact(self.runtime, b)
         result_b = publisher.publish(b, self.pages, self.archive, self.firmware, self.runtime, self.trusted,
                                      "success", SERVICE, SIM_SHA, 202, 1,
                                      f"https://github.com/{SERVICE}/actions/runs/202/artifacts/124",
@@ -435,6 +450,7 @@ class PreviewPublisherTests(unittest.TestCase):
         c = request(sha="d" * 40, updated="2026-10-02T12:00:00.000000Z", run_id=103)
         browser_archive(self.archive, c)
         firmware_artifact(self.firmware, c)
+        trusted_runtime_artifact(self.runtime, c)
         result_c = publisher.publish(c, self.pages, self.archive, self.firmware, self.runtime, self.trusted,
                                      "success", SERVICE, SIM_SHA, 203, 1,
                                      f"https://github.com/{SERVICE}/actions/runs/203/artifacts/125",
@@ -446,74 +462,48 @@ class PreviewPublisherTests(unittest.TestCase):
         self.assertEqual([item["head_sha"] for item in state["successful_previews"]],
                          [c["head_sha"]])
         self.assertIn("artifacts/125", state["successful_previews"][0]["firmware_url"])
-        for sha in (a["head_sha"], b["head_sha"]):
-            self.assertFalse((self.pages / f"pr/19/{sha}").exists())
-        self.assertTrue((self.pages / f"pr/19/{c['head_sha']}/index.html").is_file())
+        for sha, run in ((a["head_sha"], 101), (b["head_sha"], 202)):
+            self.assertFalse((self.pages / f"pr/19/{sha}-{run}-1").exists())
+        self.assertTrue((self.pages / f"pr/19/{c['head_sha']}-203-1/index.html").is_file())
 
-    def test_existing_commit_url_is_never_replaced_on_a_repeat_build(self):
+    def test_rebuild_same_source_publishes_new_immutable_attempt(self):
         first = request(run_id=100)
         self.assertEqual(self.apply(first, run_id=101)["status"], "success")
-        preview = self.pages / f"pr/19/{SHA}"
-        original = (preview / "index.html").read_bytes()
-        (self.trusted / "index.html").write_text("changed trusted shell", encoding="utf-8")
+        old = self.pages / f"pr/19/{SHA}-101-1"
+        original = (old / "index.html").read_bytes()
+        shell = self.trusted / "index.html"
+        shell.write_text(shell.read_text() + "<!-- updated trusted shell -->")
         retry = request(run_id=101)
-        browser_archive(self.archive, retry)
-        firmware_artifact(self.firmware, retry)
-        result = publisher.publish(
-            retry, self.pages, self.archive, self.firmware, self.runtime, self.trusted, "success",
-            SERVICE, SIM_SHA, 102, 1,
-            f"https://github.com/{SERVICE}/actions/runs/102/artifacts/123",
-            "token", lambda *_: live_pr(retry),
-        )
-        self.assertEqual(result["status"], "failure")
-        self.assertEqual((preview / "index.html").read_bytes(), original)
+        result = self.apply(retry, run_id=102)
+        self.assertEqual(result["status"], "success")
+        new = self.pages / f"pr/19/{SHA}-102-1"
+        self.assertNotEqual((new / "index.html").read_bytes(), original)
+        self.assertFalse(old.exists())
+        self.assertTrue(result["successful_previews"][0]["preview_url"].endswith(f"/{SHA}-102-1/"))
 
-    def test_first_new_layout_migrates_a_verified_legacy_preview_to_its_sha_url(self):
-        old = request()
-        preview = self.pages / "pr/19"
-        build = preview / f"builds/{SOURCE}/{SHA}"
-        build.mkdir(parents=True)
-        (preview / "index.html").write_text("old successful browser")
-        (build / "build-info.json").write_text(json.dumps({
-            "source": {"repository": SOURCE, "commit": SHA},
-            "simulator": {"repository": SERVICE, "commit": SIM_SHA},
-        }))
-        old_state = {
-            "latest_source_updated_at": old["source_updated_at"],
-            "latest_source_sha": SHA,
-            "latest_request_id": old["request_id"],
-            "latest_action": "build",
-            "workflow_run_id": 101,
-            "run_attempt": 1,
-            "status": "success",
-        }
-        publisher._write_json(self.pages, self.pages / ".preview-state/pr/19.json", old_state)
-        publisher._write_json(self.pages, self.pages / "status/pr/19.json", {
-            "status": "success", "request_id": old["request_id"], "source_sha": SHA,
-            "source_repository": SOURCE,
-            "preview_url": "https://alice.github.io/specter-diy-web-simulator/pr/19/",
-            "firmware_url": f"https://github.com/{SERVICE}/actions/runs/101/artifacts/123",
-            "run_url": f"https://github.com/{SERVICE}/actions/runs/101",
-        })
-        newer = request(sha="c" * 40, updated="2026-10-01T12:00:00.000000Z", run_id=102)
+    def test_rerun_attempt_has_its_own_immutable_url(self):
+        req = request()
+        self.assertEqual(self.apply(req)["status"], "success")
         result = publisher.publish(
-            newer, self.pages, self.archive, self.firmware, self.runtime, self.trusted, "failure",
-            SERVICE, SIM_SHA, 202, 1, "", "token", lambda *_: live_pr(newer),
+            req, self.pages, self.archive, self.firmware, self.runtime, self.trusted,
+            "success", SERVICE, SIM_SHA, 101, 2,
+            f"https://github.com/{SERVICE}/actions/runs/101/artifacts/124",
+            "token", lambda *_: live_pr(req),
         )
-        self.assertEqual(result["status"], "failure")
-        self.assertEqual((self.pages / f"pr/19/{SHA}/index.html").read_text(), "old successful browser")
-        state = json.loads((self.pages / ".preview-state/pr/19.json").read_text())
-        self.assertEqual(state["successful_previews"][0]["head_sha"], SHA)
+        self.assertEqual(result["status"], "success")
+        self.assertFalse((self.pages / f"pr/19/{SHA}-101-1").exists())
+        self.assertTrue((self.pages / f"pr/19/{SHA}-101-2/index.html").is_file())
 
     def test_old_completion_cannot_overwrite_newer_success_or_close_tombstone(self):
         newest = request(sha="c" * 40, updated="2026-10-01T12:00:00.000000Z", run_id=102)
         browser_archive(self.archive, newest)
         firmware_artifact(self.firmware, newest)
+        trusted_runtime_artifact(self.runtime, newest)
         publisher.publish(newest, self.pages, self.archive, self.firmware, self.runtime, self.trusted,
                           "success", SERVICE, SIM_SHA, 202, 1,
                           f"https://github.com/{SERVICE}/actions/runs/202/artifacts/123",
                           "token", lambda *_: live_pr(newest))
-        preview_file = self.pages / f"pr/19/{newest['head_sha']}/index.html"
+        preview_file = self.pages / f"pr/19/{newest['head_sha']}-202-1/index.html"
         self.assertTrue(preview_file.is_file())
         older = request(sha=SHA, updated=UPDATED, run_id=101)
         before = (self.pages / "status/pr/19.json").read_text()

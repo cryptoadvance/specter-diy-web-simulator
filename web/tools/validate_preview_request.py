@@ -16,6 +16,15 @@ REQUEST_RE = re.compile(
 )
 
 
+def preview_revision(head_sha: str, run_id: int, run_attempt: int) -> str:
+    """Immutable publication identity for one actual simulator workflow attempt."""
+    if (not isinstance(head_sha, str) or not SHA_RE.fullmatch(head_sha) or
+            type(run_id) is not int or run_id <= 0 or
+            type(run_attempt) is not int or run_attempt <= 0):
+        raise ValueError("Invalid preview revision")
+    return f"{head_sha}-{run_id}-{run_attempt}"
+
+
 def parse_time(value: str) -> datetime:
     if not isinstance(value, str) or len(value) > 40:
         raise ValueError("source_updated_at must be an RFC3339 timestamp")
