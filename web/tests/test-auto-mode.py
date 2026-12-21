@@ -24,6 +24,8 @@ class AutoModeTests(unittest.TestCase):
         self.card = {"id": 5, "issue_url": self.command["issue_url"], "user": {"login": "the-bot"},
                      "body": MARKER}
         self.calls = []
+        self.token_calls = []
+        self.permission_calls = []
         self.reopened = []
         self.deleted = False
         self.pr_state = "OPEN"
@@ -36,9 +38,11 @@ class AutoModeTests(unittest.TestCase):
 
     def api(self, method, path, token, data=None):
         self.calls.append((method, path))
+        self.token_calls.append((method, path, token))
         if path.endswith("/pulls/42"):
             return self.pr
         if path.endswith("/collaborators/alice/permission"):
+            self.permission_calls.append(token)
             return {"permission": self.permission}
         if path.endswith("/actions/workflows/preview.yml/dispatches"):
             self.dispatches.append((token, data))
@@ -104,11 +108,16 @@ class AutoModeTests(unittest.TestCase):
 
     def catch_up(self, sha="a" * 40, base_sha="c" * 40):
         return auto.catch_up(42, 123, sha, self.pages, "token", "dispatch-token",
-                             "11", "1", self.api, original_base_sha=base_sha)
+                             "11", "1", self.api, original_base_sha=base_sha,
+                             permission_token="permission-token")
 
     def test_changed_head_after_persist_is_dispatched_once(self):
         self.update()
         self.assertEqual(self.catch_up(), "dispatched")
+        self.assertEqual(self.permission_calls, ["permission-token"])
+        self.assertIn(("GET", "/repos/cryptoadvance/specter-diy/pulls/42", "token"), self.token_calls)
+        self.assertIn(("GET", "/repos/cryptoadvance/specter-diy/collaborators/alice/permission",
+                       "permission-token"), self.token_calls)
         token, data = self.dispatches[0]
         self.assertEqual(token, "dispatch-token")
         self.assertEqual(data["ref"], "main")
@@ -147,8 +156,54 @@ class AutoModeTests(unittest.TestCase):
         self.assertEqual(
             condition,
             "if: ${{ !cancelled() && steps.persist.outcome == 'success' && "
+            "steps.permission-token.outcome == 'success' && "
             "inputs.action == 'set' && inputs.head_sha != '' }}",
         )
+
+    def test_workflow_scopes_separate_app_token_and_protects_its_key(self):
+        workflow = (Path(__file__).resolve().parents[2] /
+                    ".github/workflows/auto-mode.yml").read_text()
+        self.assertIn("environment: firmware-status", workflow)
+        app_step = workflow.split("- name: Create read-only Specter repository permission token", 1)[1]
+        app_step, catchup = app_step.split("- name: Catch up if the PR head changed", 1)
+        self.assertIn("owner: cryptoadvance", app_step)
+        self.assertIn("repositories: specter-diy", app_step)
+        self.assertIn("permission-metadata: read", app_step)
+        self.assertNotIn("permission-statuses:", app_step)
+        self.assertIn("SPECTER_PERMISSION_TOKEN: ${{ steps.permission-token.outputs.token }}", catchup)
+
+    def test_permission_api_failure_and_missing_token_never_dispatch(self):
+        self.update()
+
+        def forbidden(method, path, token, data=None):
+            if "/collaborators/" in path:
+                self.assertEqual(token, "permission-token")
+                raise HTTPError(path, 403, "forbidden", None, None)
+            return self.api(method, path, token, data)
+
+        with self.assertRaises(HTTPError):
+            auto.catch_up(42, 123, "a" * 40, self.pages, "token", "dispatch-token",
+                          "11", "1", forbidden, original_base_sha="c" * 40,
+                          permission_token="permission-token")
+        with self.assertRaisesRegex(ValueError, "missing repository-permission token"):
+            auto.catch_up(42, 123, "a" * 40, self.pages, "token", "dispatch-token",
+                          "11", "1", self.api, original_base_sha="c" * 40,
+                          permission_token="")
+        self.assertEqual(self.dispatches, [])
+
+    def test_permission_lookup_404_is_rejected_without_dispatch(self):
+        self.update()
+
+        def not_found(method, path, token, data=None):
+            if "/collaborators/" in path:
+                raise HTTPError(path, 404, "not found", None, None)
+            return self.api(method, path, token, data)
+
+        self.assertEqual(auto.catch_up(
+            42, 123, "a" * 40, self.pages, "token", "dispatch-token", "11", "1",
+            not_found, original_base_sha="c" * 40, permission_token="permission-token"),
+            "invalid-approval")
+        self.assertEqual(self.dispatches, [])
 
     def test_unchanged_head_does_not_dispatch(self):
         self.update()
