@@ -147,7 +147,7 @@ def update_mode(number, comment_id, mode, token, bot_login, request_fn=api, *, p
 
 
 def catch_up(number, comment_id, original_sha, pages, read_token, dispatch_token,
-             run_id, run_attempt, request_fn=api, *, original_base_sha=""):
+             run_id, run_attempt, request_fn=api, *, original_base_sha="", permission_token):
     """After the state push, reconcile changed revisions using live authorization."""
     if (type(number) is not int or not 1 <= number <= 9999999 or
             type(comment_id) is not int or comment_id <= 0 or
@@ -172,9 +172,11 @@ def catch_up(number, comment_id, original_sha, pages, read_token, dispatch_token
                               expected_created_at=approval["created_at"])
     if not approver:
         return "invalid-approval"
+    if not permission_token:
+        raise ValueError("missing repository-permission token")
     try:
         permission = request_fn("GET", f"/repos/{TARGET_REPOSITORY}/collaborators/{approver}/permission",
-                                read_token)
+                                permission_token)
     except HTTPError as exc:
         if exc.code == 404:
             return "invalid-approval"
@@ -206,7 +208,8 @@ if __name__ == "__main__":
         print(catch_up(number, comment_id, os.environ["APPROVED_HEAD_SHA"], pages, token,
                        os.environ["GH_TOKEN"], os.environ["GITHUB_RUN_ID"],
                        os.environ["GITHUB_RUN_ATTEMPT"],
-                       original_base_sha=os.environ.get("APPROVED_BASE_SHA", "")))
+                       original_base_sha=os.environ.get("APPROVED_BASE_SHA", ""),
+                       permission_token=os.environ["SPECTER_PERMISSION_TOKEN"]))
     elif not sys.argv[1:]:
         print(update_mode(number, comment_id, os.environ["AUTO_MODE_ACTION"], token,
                           os.environ["SPECTER_PREVIEW_BOT_LOGIN"], pages=pages))
