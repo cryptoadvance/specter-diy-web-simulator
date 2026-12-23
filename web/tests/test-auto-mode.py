@@ -168,6 +168,29 @@ class AutoModeTests(unittest.TestCase):
         )
         # The job reads the state persisted by `update` instead of trusting it.
         self.assertIn("bash web/tools/checkout_comment_state.sh", catch_up_job)
+        self.assertIn("group: preview-publish-${{ github.repository }}\n", catch_up_job)
+
+    def test_update_job_persists_state_and_warns_without_catch_up(self):
+        update_job, _ = self.workflow_jobs()
+        self.assertIn("bash web/tools/commit_comment_state.sh --single-pr\n", update_job)
+        self.assertIn("inputs.head_sha != '' && vars.SPECTER_FIRMWARE_STATUS_ENABLED != 'true' }}", update_job)
+        self.assertIn("comment /build on the PR", update_job)
+
+    def test_catch_up_step_runs_the_script_with_its_inputs(self):
+        _, catch_up_job = self.workflow_jobs()
+        self.assertIn("      PR_NUMBER: ${{ inputs.pr_number }}\n", catch_up_job)
+        self.assertIn("      PAGES_DIR: ${{ github.workspace }}/pages\n", catch_up_job)
+        step = catch_up_job.split("- name: Catch up if the PR head changed", 1)[1]
+        self.assertNotIn("if:", step)
+        self.assertIn("run: python3 web/tools/auto_mode.py --catch-up\n", step)
+        self.assertEqual(dict(re.findall(r"^          ([A-Z_]+): (.+)$", step, re.MULTILINE)), {
+            "COMMENT_ID": "${{ inputs.comment_id }}",
+            "APPROVED_HEAD_SHA": "${{ inputs.head_sha }}",
+            "APPROVED_BASE_SHA": "${{ inputs.base_sha }}",
+            "SPECTER_PREVIEW_BOT_TOKEN": "${{ secrets.SPECTER_PREVIEW_BOT_TOKEN }}",
+            "SPECTER_PERMISSION_TOKEN": "${{ steps.permission-token.outputs.token }}",
+            "GH_TOKEN": "${{ github.token }}",
+        })
 
     def test_workflow_isolates_app_key_in_least_privilege_job(self):
         update_job, catch_up_job = self.workflow_jobs()
@@ -175,7 +198,9 @@ class AutoModeTests(unittest.TestCase):
         self.assertNotIn("SPECTER_FIRMWARE_STATUS_APP", update_job)
         self.assertNotIn("actions: write", update_job)
         self.assertIn("environment: firmware-status\n", catch_up_job)
-        self.assertNotIn("contents: write", catch_up_job)
+        permissions = re.search(r"\n    permissions:\n((?:      .*\n)+)", catch_up_job).group(1)
+        self.assertEqual(re.findall(r"^      ([a-z-]+): (\w+)", permissions, re.MULTILINE),
+                         [("contents", "read"), ("actions", "write")])
         app_step = catch_up_job.split("- name: Create read-only Specter repository permission token", 1)[1]
         app_step, catch_up_step = app_step.split("- name: Catch up if the PR head changed", 1)
         self.assertIn("owner: cryptoadvance", app_step)

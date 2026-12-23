@@ -73,8 +73,8 @@ jobs:
       - name: Warn when catch-up is not configured
         if: ${{ !cancelled() && inputs.action == 'set' && inputs.head_sha != '' && vars.SPECTER_FIRMWARE_STATUS_ENABLED != 'true' }}
         run: >-
-          echo "::warning title=Catch-up disabled::SPECTER_FIRMWARE_STATUS_ENABLED is not 'true'.
-          If the PR head or base changed during approval, no build is dispatched; comment /build again."
+          echo "::warning title=Catch-up disabled::SPECTER_FIRMWARE_STATUS_ENABLED is not 'true', so catch-up is skipped.
+          A change made while the approval was being saved may not be built; comment /build on the PR to build it."
 
   catch-up:
     name: Catch up a changed PR head or base

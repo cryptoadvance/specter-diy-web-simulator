@@ -334,8 +334,9 @@ short-lived token from the Specter Firmware Status App, restricted to
 read access implicitly, so the App's permissions do not change. The private key
 itself can still mint a token with `statuses: write`.
 
-The key is referenced only in this job, which runs in the `firmware-status`
-environment with `contents: read` and `actions: write`. The job runs only when
+Within `auto-mode.yml`, only this job references the key (the two firmware
+status jobs in `preview.yml` use it too). It runs in the `firmware-status`
+environment with `contents: read` and `actions: write`, and only when
 `SPECTER_FIRMWARE_STATUS_ENABLED` is `true`. Otherwise it is skipped, the
 `update` job shows a warning, and a maintainer can comment `/build` to build the
 new revision. Disabling the variable therefore also disables the catch-up.
