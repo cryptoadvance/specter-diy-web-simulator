@@ -71,9 +71,9 @@ jobs:
           fi
 
       - name: Warn when catch-up is not configured
-        if: ${{ !cancelled() && inputs.action == 'set' && inputs.head_sha != '' && vars.SPECTER_FIRMWARE_STATUS_ENABLED != 'true' }}
+        if: ${{ !cancelled() && inputs.action == 'set' && inputs.head_sha != '' && vars.SPECTER_PERMISSION_APP_CLIENT_ID == '' }}
         run: >-
-          echo "::warning title=Catch-up disabled::SPECTER_FIRMWARE_STATUS_ENABLED is not 'true', so catch-up is skipped.
+          echo "::warning title=Catch-up disabled::SPECTER_PERMISSION_APP_CLIENT_ID is not set, so catch-up is skipped.
           A change made while the approval was being saved may not be built; comment /build on the PR to build it."
 
   catch-up:
@@ -82,19 +82,19 @@ jobs:
     # update does not suppress a live approval, and an approval that was never
     # persisted is reported as superseded.
     needs: update
-    # SPECTER_FIRMWARE_STATUS_ENABLED is set only once the App, its environment
-    # secret and the branch restriction exist. Skipping the whole job until then
-    # keeps GitHub from creating an unprotected firmware-status environment.
+    # The client ID is added last, once the App, its environment secret and the
+    # branch restriction exist. Skipping the whole job until then keeps GitHub
+    # from creating an unprotected permission-reader environment.
     if: >-
       ${{ !cancelled() &&
       github.repository == 'cryptoadvance/specter-diy-web-simulator' &&
       github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
-      vars.SPECTER_FIRMWARE_STATUS_ENABLED == 'true' &&
+      vars.SPECTER_PERMISSION_APP_CLIENT_ID != '' &&
       inputs.action == 'set' && inputs.head_sha != '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    # The App key is restricted to this trusted default-branch environment.
-    environment: firmware-status
+    # A separate read-only App, so this job never holds a key that can write.
+    environment: permission-reader
     permissions:
       contents: read
       actions: write  # Dispatch only to this simulator.
@@ -117,8 +117,8 @@ jobs:
         id: permission-token
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
         with:
-          client-id: ${{ vars.SPECTER_FIRMWARE_STATUS_APP_CLIENT_ID }}
-          private-key: ${{ secrets.SPECTER_FIRMWARE_STATUS_APP_PRIVATE_KEY }}
+          client-id: ${{ vars.SPECTER_PERMISSION_APP_CLIENT_ID }}
+          private-key: ${{ secrets.SPECTER_PERMISSION_APP_PRIVATE_KEY }}
           owner: cryptoadvance
           repositories: specter-diy
           permission-metadata: read

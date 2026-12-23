@@ -277,16 +277,14 @@ remain part of the preview result/comment; they do not change this firmware-only
 status. The status API receives the validated 40-character PR head SHA, never a
 branch name or a synthetic merge SHA.
 
-Set up a dedicated GitHub App for this status integration. The
-[auto-mode catch-up](#auto-mode-catch-up) uses the same App for a read-only
-permission lookup.
+Set up a dedicated GitHub App for this one status integration:
 
 1. An owner of the `cryptoadvance` organization creates an organization-owned
    GitHub App named **Specter Firmware Status**. No webhook URL or subscribed
    events are needed; disable the webhook.
 2. Under **Repository permissions**, grant only **Commit statuses: Read and
    write**. Leave organization and account permissions unset, and keep the
-   default read-only Metadata permission. The status jobs mint a short-lived
+   default read-only Metadata permission. The workflow mints a short-lived
    installation token restricted again to `cryptoadvance/specter-diy` and
    `statuses: write`.
 3. Install the App on the `cryptoadvance` organization and select **Only select
@@ -328,18 +326,26 @@ only needs to represent the exact-SHA firmware result.
 A PR head or base can change while a `/build-auto` approval is being saved. The
 `catch-up` job in `auto-mode.yml` then dispatches the preview for the new
 revision, after checking that the approver still has write access to Specter
-DIY. The machine user cannot query that permission, so the job mints a second,
-short-lived token from the Specter Firmware Status App, restricted to
-`cryptoadvance/specter-diy` and `metadata: read`. Every GitHub App has Metadata
-read access implicitly, so the App's permissions do not change. The private key
-itself can still mint a token with `statuses: write`.
+DIY. The machine user cannot query that permission, so the job uses a second,
+read-only GitHub App. Do not reuse the Specter Firmware Status App: its key can
+write commit statuses.
 
-Within `auto-mode.yml`, only this job references the key (the two firmware
-status jobs in `preview.yml` use it too). It runs in the `firmware-status`
-environment with `contents: read` and `actions: write`, and only when
-`SPECTER_FIRMWARE_STATUS_ENABLED` is `true`. Otherwise it is skipped, the
-`update` job shows a warning, and a maintainer can comment `/build` to build the
-new revision. Disabling the variable therefore also disables the catch-up.
+1. An owner of the `cryptoadvance` organization creates an organization-owned
+   GitHub App named **Specter Permission Reader** with the webhook disabled.
+   Under **Repository permissions**, grant only **Metadata: Read-only**.
+2. Install the App on the `cryptoadvance` organization and select **Only select
+   repositories → specter-diy**.
+3. In the production Web Simulator repository, create an environment named
+   `permission-reader` and allow deployments from `main` only, without required
+   reviewers. Add the App's private key as the environment secret
+   `SPECTER_PERMISSION_APP_PRIVATE_KEY`, not as a repository-wide secret.
+4. Only then add the repository variable `SPECTER_PERMISSION_APP_CLIENT_ID`
+   with the App's Client ID. It switches the catch-up on.
+
+The job runs with `contents: read` and `actions: write` and mints a short-lived
+token restricted to `cryptoadvance/specter-diy` and `metadata: read`. While the
+variable is unset, the job is skipped, the `update` job shows a warning, and a
+maintainer can comment `/build` to build the new revision.
 
 ### Production merge prerequisite: protect `main`
 

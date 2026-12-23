@@ -163,7 +163,7 @@ class AutoModeTests(unittest.TestCase):
             "${{ !cancelled() && "
             "github.repository == 'cryptoadvance/specter-diy-web-simulator' && "
             "github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && "
-            "vars.SPECTER_FIRMWARE_STATUS_ENABLED == 'true' && "
+            "vars.SPECTER_PERMISSION_APP_CLIENT_ID != '' && "
             "inputs.action == 'set' && inputs.head_sha != '' }}",
         )
         # The job reads the state persisted by `update` instead of trusting it.
@@ -173,7 +173,7 @@ class AutoModeTests(unittest.TestCase):
     def test_update_job_persists_state_and_warns_without_catch_up(self):
         update_job, _ = self.workflow_jobs()
         self.assertIn("bash web/tools/commit_comment_state.sh --single-pr\n", update_job)
-        self.assertIn("inputs.head_sha != '' && vars.SPECTER_FIRMWARE_STATUS_ENABLED != 'true' }}", update_job)
+        self.assertIn("inputs.head_sha != '' && vars.SPECTER_PERMISSION_APP_CLIENT_ID == '' }}", update_job)
         self.assertIn("comment /build on the PR", update_job)
 
     def test_catch_up_step_runs_the_script_with_its_inputs(self):
@@ -195,9 +195,11 @@ class AutoModeTests(unittest.TestCase):
     def test_workflow_isolates_app_key_in_least_privilege_job(self):
         update_job, catch_up_job = self.workflow_jobs()
         self.assertNotIn("environment:", update_job)
-        self.assertNotIn("SPECTER_FIRMWARE_STATUS_APP", update_job)
+        self.assertNotIn("SPECTER_PERMISSION_APP_PRIVATE_KEY", update_job)
+        # The key that can write commit statuses must never be used here.
+        self.assertNotIn("FIRMWARE_STATUS", update_job + catch_up_job)
         self.assertNotIn("actions: write", update_job)
-        self.assertIn("environment: firmware-status\n", catch_up_job)
+        self.assertIn("environment: permission-reader\n", catch_up_job)
         permissions = re.search(r"\n    permissions:\n((?:      .*\n)+)", catch_up_job).group(1)
         self.assertEqual(re.findall(r"^      ([a-z-]+): (\w+)", permissions, re.MULTILINE),
                          [("contents", "read"), ("actions", "write")])
@@ -205,6 +207,8 @@ class AutoModeTests(unittest.TestCase):
         app_step, catch_up_step = app_step.split("- name: Catch up if the PR head changed", 1)
         self.assertIn("owner: cryptoadvance", app_step)
         self.assertIn("repositories: specter-diy", app_step)
+        self.assertIn("client-id: ${{ vars.SPECTER_PERMISSION_APP_CLIENT_ID }}\n", app_step)
+        self.assertIn("private-key: ${{ secrets.SPECTER_PERMISSION_APP_PRIVATE_KEY }}\n", app_step)
         self.assertEqual(re.findall(r"(permission-[a-z-]+): (\w+)", app_step),
                          [("permission-metadata", "read")])
         self.assertIn("SPECTER_PERMISSION_TOKEN: ${{ steps.permission-token.outputs.token }}", catch_up_step)
