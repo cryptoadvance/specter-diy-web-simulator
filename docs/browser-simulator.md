@@ -277,14 +277,16 @@ remain part of the preview result/comment; they do not change this firmware-only
 status. The status API receives the validated 40-character PR head SHA, never a
 branch name or a synthetic merge SHA.
 
-Set up a dedicated GitHub App for this one status integration:
+Set up a dedicated GitHub App for this status integration. The
+[auto-mode catch-up](#auto-mode-catch-up) uses the same App for a read-only
+permission lookup.
 
 1. An owner of the `cryptoadvance` organization creates an organization-owned
    GitHub App named **Specter Firmware Status**. No webhook URL or subscribed
    events are needed; disable the webhook.
 2. Under **Repository permissions**, grant only **Commit statuses: Read and
    write**. Leave organization and account permissions unset, and keep the
-   default read-only Metadata permission. The workflow mints a short-lived
+   default read-only Metadata permission. The status jobs mint a short-lived
    installation token restricted again to `cryptoadvance/specter-diy` and
    `statuses: write`.
 3. Install the App on the `cryptoadvance` organization and select **Only select
@@ -320,6 +322,23 @@ stops future reports but does not erase a success already recorded for the same
 SHA; a new SHA without its own successful status remains blocked. This
 integration reports a commit status rather than a Check Run because the check
 only needs to represent the exact-SHA firmware result.
+
+### Auto-mode catch-up
+
+A PR head or base can change while a `/build-auto` approval is being saved. The
+`catch-up` job in `auto-mode.yml` then dispatches the preview for the new
+revision, after checking that the approver still has write access to Specter
+DIY. The machine user cannot query that permission, so the job mints a second,
+short-lived token from the Specter Firmware Status App, restricted to
+`cryptoadvance/specter-diy` and `metadata: read`. Every GitHub App has Metadata
+read access implicitly, so the App's permissions do not change. The private key
+itself can still mint a token with `statuses: write`.
+
+The key is referenced only in this job, which runs in the `firmware-status`
+environment with `contents: read` and `actions: write`. The job runs only when
+`SPECTER_FIRMWARE_STATUS_ENABLED` is `true`. Otherwise it is skipped, the
+`update` job shows a warning, and a maintainer can comment `/build` to build the
+new revision. Disabling the variable therefore also disables the catch-up.
 
 ### Production merge prerequisite: protect `main`
 
@@ -508,7 +527,8 @@ successful workflow run. Set `SPECTER_FIRMWARE_STATUS_BOT_LOGIN` only if the App
 slug differs from `specter-firmware-status[bot]`. Uncertainty triggers a rebuild.
 
 Approval and auto-mode jobs read public state without a Git credential and set
-`GH_TOKEN` only for persistence. The writer restricts changed paths to the
-current PR (or evictions by the publisher) and pushes only to the official
+`GH_TOKEN` only for persistence. The auto-mode `catch-up` job uses it only to
+dispatch a preview and cannot write repository contents. The writer restricts
+changed paths to the current PR (or evictions by the publisher) and pushes only to the official
 `gh-pages` branch. The job-level `contents: write` permission remains repository
 wide; enforce the actual authorization boundary with branch/ruleset protection.

@@ -2,6 +2,7 @@
 """Persistent approval pointer and managed comment regression tests."""
 import json
 from pathlib import Path
+import re
 import sys
 import unittest
 from tempfile import TemporaryDirectory
@@ -147,30 +148,41 @@ class AutoModeTests(unittest.TestCase):
         self.assertEqual(len(self.dispatches), 1)
         self.assertEqual(self.dispatches[0][1]["inputs"]["head_sha"], "b" * 40)
 
-    def test_catch_up_workflow_runs_after_display_failure(self):
+    def workflow_jobs(self):
         workflow = (Path(__file__).resolve().parents[2] /
-                    ".github/workflows/auto-mode.yml").read_text()
-        catch_up = workflow.split("- name: Catch up if the PR head changed", 1)[1]
-        condition = next(line.strip() for line in catch_up.splitlines()
-                         if line.strip().startswith("if:"))
+                    ".github/workflows/auto-mode.yml").read_text(encoding="utf-8")
+        update_job, catch_up_job = workflow.split("\n  catch-up:\n")
+        return update_job, catch_up_job
+
+    def test_catch_up_job_is_gated_and_runs_after_display_failure(self):
+        _, catch_up_job = self.workflow_jobs()
+        self.assertIn("needs: update\n", catch_up_job)
+        condition = catch_up_job.split("if: >-", 1)[1].split("runs-on:", 1)[0]
         self.assertEqual(
-            condition,
-            "if: ${{ !cancelled() && steps.persist.outcome == 'success' && "
-            "steps.permission-token.outcome == 'success' && "
+            " ".join(condition.split()),
+            "${{ !cancelled() && "
+            "github.repository == 'cryptoadvance/specter-diy-web-simulator' && "
+            "github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && "
+            "vars.SPECTER_FIRMWARE_STATUS_ENABLED == 'true' && "
             "inputs.action == 'set' && inputs.head_sha != '' }}",
         )
+        # The job reads the state persisted by `update` instead of trusting it.
+        self.assertIn("bash web/tools/checkout_comment_state.sh", catch_up_job)
 
-    def test_workflow_scopes_separate_app_token_and_protects_its_key(self):
-        workflow = (Path(__file__).resolve().parents[2] /
-                    ".github/workflows/auto-mode.yml").read_text()
-        self.assertIn("environment: firmware-status", workflow)
-        app_step = workflow.split("- name: Create read-only Specter repository permission token", 1)[1]
-        app_step, catchup = app_step.split("- name: Catch up if the PR head changed", 1)
+    def test_workflow_isolates_app_key_in_least_privilege_job(self):
+        update_job, catch_up_job = self.workflow_jobs()
+        self.assertNotIn("environment:", update_job)
+        self.assertNotIn("SPECTER_FIRMWARE_STATUS_APP", update_job)
+        self.assertNotIn("actions: write", update_job)
+        self.assertIn("environment: firmware-status\n", catch_up_job)
+        self.assertNotIn("contents: write", catch_up_job)
+        app_step = catch_up_job.split("- name: Create read-only Specter repository permission token", 1)[1]
+        app_step, catch_up_step = app_step.split("- name: Catch up if the PR head changed", 1)
         self.assertIn("owner: cryptoadvance", app_step)
         self.assertIn("repositories: specter-diy", app_step)
-        self.assertIn("permission-metadata: read", app_step)
-        self.assertNotIn("permission-statuses:", app_step)
-        self.assertIn("SPECTER_PERMISSION_TOKEN: ${{ steps.permission-token.outputs.token }}", catchup)
+        self.assertEqual(re.findall(r"(permission-[a-z-]+): (\w+)", app_step),
+                         [("permission-metadata", "read")])
+        self.assertIn("SPECTER_PERMISSION_TOKEN: ${{ steps.permission-token.outputs.token }}", catch_up_step)
 
     def test_permission_api_failure_and_missing_token_never_dispatch(self):
         self.update()

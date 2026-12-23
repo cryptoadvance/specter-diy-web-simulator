@@ -32,11 +32,8 @@ jobs:
     if: github.repository == 'cryptoadvance/specter-diy-web-simulator' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    # The App key is restricted to this trusted default-branch environment.
-    environment: firmware-status
     permissions:
       contents: write
-      actions: write  # Dispatch only to this simulator after approval is persisted.
     env:
       PR_NUMBER: ${{ inputs.pr_number }}
       PAGES_DIR: ${{ github.workspace }}/pages
@@ -73,10 +70,51 @@ jobs:
             bash web/tools/commit_comment_state.sh --single-pr
           fi
 
+      - name: Warn when catch-up is not configured
+        if: ${{ !cancelled() && inputs.action == 'set' && inputs.head_sha != '' && vars.SPECTER_FIRMWARE_STATUS_ENABLED != 'true' }}
+        run: >-
+          echo "::warning title=Catch-up disabled::SPECTER_FIRMWARE_STATUS_ENABLED is not 'true'.
+          If the PR head or base changed during approval, no build is dispatched; comment /build again."
+
+  catch-up:
+    name: Catch up a changed PR head or base
+    # This job re-reads the persisted state from gh-pages: a failed display
+    # update does not suppress a live approval, and an approval that was never
+    # persisted is reported as superseded.
+    needs: update
+    # SPECTER_FIRMWARE_STATUS_ENABLED is set only once the App, its environment
+    # secret and the branch restriction exist. Skipping the whole job until then
+    # keeps GitHub from creating an unprotected firmware-status environment.
+    if: >-
+      ${{ !cancelled() &&
+      github.repository == 'cryptoadvance/specter-diy-web-simulator' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      vars.SPECTER_FIRMWARE_STATUS_ENABLED == 'true' &&
+      inputs.action == 'set' && inputs.head_sha != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    # The App key is restricted to this trusted default-branch environment.
+    environment: firmware-status
+    permissions:
+      contents: read
+      actions: write  # Dispatch only to this simulator.
+    env:
+      PR_NUMBER: ${{ inputs.pr_number }}
+      PAGES_DIR: ${{ github.workspace }}/pages
+    concurrency:
+      group: preview-publish-${{ github.repository }}
+      cancel-in-progress: false
+      queue: max
+    steps:
+      - name: Check out trusted simulator code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Load persisted PR state
+        run: bash web/tools/checkout_comment_state.sh
       - name: Create read-only Specter repository permission token
         id: permission-token
-        # A failed display update must not suppress a persisted, live approval.
-        if: ${{ !cancelled() && steps.persist.outcome == 'success' && inputs.action == 'set' && inputs.head_sha != '' }}
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
         with:
           client-id: ${{ vars.SPECTER_FIRMWARE_STATUS_APP_CLIENT_ID }}
@@ -86,8 +124,6 @@ jobs:
           permission-metadata: read
 
       - name: Catch up if the PR head changed or base changed before approval was persisted
-        # A failed display update must not suppress a persisted, live approval.
-        if: ${{ !cancelled() && steps.persist.outcome == 'success' && steps.permission-token.outcome == 'success' && inputs.action == 'set' && inputs.head_sha != '' }}
         env:
           COMMENT_ID: ${{ inputs.comment_id }}
           APPROVED_HEAD_SHA: ${{ inputs.head_sha }}
