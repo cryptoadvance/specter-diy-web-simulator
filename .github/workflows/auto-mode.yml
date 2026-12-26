@@ -34,7 +34,6 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: write
-      actions: write  # Dispatch only to this simulator after approval is persisted.
     env:
       PR_NUMBER: ${{ inputs.pr_number }}
       PAGES_DIR: ${{ github.workspace }}/pages
@@ -71,13 +70,65 @@ jobs:
             bash web/tools/commit_comment_state.sh --single-pr
           fi
 
+      - name: Warn when catch-up is not configured
+        if: ${{ !cancelled() && inputs.action == 'set' && inputs.head_sha != '' && vars.SPECTER_PERMISSION_APP_CLIENT_ID == '' }}
+        run: >-
+          echo "::warning title=Catch-up disabled::SPECTER_PERMISSION_APP_CLIENT_ID is not set, so catch-up is skipped.
+          A change made while the approval was being saved may not be built; comment /build on the PR to build it."
+
+  catch-up:
+    name: Catch up a changed PR head or base
+    # This job re-reads the persisted state from gh-pages: a failed display
+    # update does not suppress a live approval, and an approval that was never
+    # persisted is reported as superseded.
+    needs: update
+    # The client ID is added last, once the App, its environment secret and the
+    # branch restriction exist. Skipping the whole job until then keeps GitHub
+    # from creating an unprotected permission-reader environment.
+    if: >-
+      ${{ !cancelled() &&
+      github.repository == 'cryptoadvance/specter-diy-web-simulator' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      vars.SPECTER_PERMISSION_APP_CLIENT_ID != '' &&
+      inputs.action == 'set' && inputs.head_sha != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    # A separate read-only App, so this job never holds a key that can write.
+    environment: permission-reader
+    permissions:
+      contents: read
+      actions: write  # Dispatch only to this simulator.
+    env:
+      PR_NUMBER: ${{ inputs.pr_number }}
+      PAGES_DIR: ${{ github.workspace }}/pages
+    concurrency:
+      group: preview-publish-${{ github.repository }}
+      cancel-in-progress: false
+      queue: max
+    steps:
+      - name: Check out trusted simulator code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Load persisted PR state
+        run: bash web/tools/checkout_comment_state.sh
+      - name: Create read-only Specter repository permission token
+        id: permission-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          client-id: ${{ vars.SPECTER_PERMISSION_APP_CLIENT_ID }}
+          private-key: ${{ secrets.SPECTER_PERMISSION_APP_PRIVATE_KEY }}
+          owner: cryptoadvance
+          repositories: specter-diy
+          permission-metadata: read
+
       - name: Catch up if the PR head changed or base changed before approval was persisted
-        # A failed display update must not suppress a persisted, live approval.
-        if: ${{ !cancelled() && steps.persist.outcome == 'success' && inputs.action == 'set' && inputs.head_sha != '' }}
         env:
           COMMENT_ID: ${{ inputs.comment_id }}
           APPROVED_HEAD_SHA: ${{ inputs.head_sha }}
           APPROVED_BASE_SHA: ${{ inputs.base_sha }}
           SPECTER_PREVIEW_BOT_TOKEN: ${{ secrets.SPECTER_PREVIEW_BOT_TOKEN }}
+          SPECTER_PERMISSION_TOKEN: ${{ steps.permission-token.outputs.token }}
           GH_TOKEN: ${{ github.token }}
         run: python3 web/tools/auto_mode.py --catch-up

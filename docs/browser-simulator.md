@@ -321,6 +321,32 @@ SHA; a new SHA without its own successful status remains blocked. This
 integration reports a commit status rather than a Check Run because the check
 only needs to represent the exact-SHA firmware result.
 
+### Auto-mode catch-up
+
+A PR head or base can change while a `/build-auto` approval is being saved. The
+`catch-up` job in `auto-mode.yml` then dispatches the preview for the new
+revision, after checking that the approver still has write access to Specter
+DIY. The machine user cannot query that permission, so the job uses a second,
+read-only GitHub App. Do not reuse the Specter Firmware Status App: its key can
+write commit statuses.
+
+1. An owner of the `cryptoadvance` organization creates an organization-owned
+   GitHub App named **Specter Permission Reader** with the webhook disabled.
+   Under **Repository permissions**, grant only **Metadata: Read-only**.
+2. Install the App on the `cryptoadvance` organization and select **Only select
+   repositories → specter-diy**.
+3. In the production Web Simulator repository, create an environment named
+   `permission-reader` and allow deployments from `main` only, without required
+   reviewers. Add the App's private key as the environment secret
+   `SPECTER_PERMISSION_APP_PRIVATE_KEY`, not as a repository-wide secret.
+4. Only then add the repository variable `SPECTER_PERMISSION_APP_CLIENT_ID`
+   with the App's Client ID. It switches the catch-up on.
+
+The job runs with `contents: read` and `actions: write` and mints a short-lived
+token restricted to `cryptoadvance/specter-diy` and `metadata: read`. While the
+variable is unset, the job is skipped, the `update` job shows a warning, and a
+maintainer can comment `/build` to build the new revision.
+
 ### Production merge prerequisite: protect `main`
 
 An organization administrator must configure branch protection or a repository
@@ -508,7 +534,8 @@ successful workflow run. Set `SPECTER_FIRMWARE_STATUS_BOT_LOGIN` only if the App
 slug differs from `specter-firmware-status[bot]`. Uncertainty triggers a rebuild.
 
 Approval and auto-mode jobs read public state without a Git credential and set
-`GH_TOKEN` only for persistence. The writer restricts changed paths to the
-current PR (or evictions by the publisher) and pushes only to the official
+`GH_TOKEN` only for persistence. The auto-mode `catch-up` job uses it only to
+dispatch a preview and cannot write repository contents. The writer restricts
+changed paths to the current PR (or evictions by the publisher) and pushes only to the official
 `gh-pages` branch. The job-level `contents: write` permission remains repository
 wide; enforce the actual authorization boundary with branch/ruleset protection.
